@@ -13,6 +13,7 @@ import argparse
 import urllib.request
 import urllib.error
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 
@@ -22,7 +23,7 @@ MARKETPLACE_BASE_URL = (
 )
 
 # Supported target platforms: (marketplace platform ID, output subdirectory name)
-PLATFORMS: list[tuple[str | None, str]] = [
+PLATFORMS: List[Tuple[Optional[str], str]] = [
     ("win32-x64", "windows"),
     ("linux-x64", "linux"),
 ]
@@ -40,7 +41,7 @@ def default_ext_dir() -> Path:
     return Path(os.environ.get("USERPROFILE", os.environ.get("HOME", "~"))) / ".vscode" / "extensions"
 
 
-def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
+def get_installed_extensions(ext_dir: Path) -> List[Tuple[str, str, str]]:
     """Scan a VS Code extensions directory and collect extension metadata.
 
     Each extension subdirectory is expected to contain a ``package.json``
@@ -60,7 +61,7 @@ def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
     if not ext_dir.exists():
         sys.exit(f"Error: extensions directory not found: {ext_dir}")
 
-    extensions: list[tuple[str, str, str]] = []
+    extensions: List[Tuple[str, str, str]] = []
     for d in sorted(ext_dir.iterdir()):
         pkg = d / "package.json"
         if not d.is_dir() or not pkg.exists():
@@ -77,7 +78,7 @@ def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
     return extensions
 
 
-def build_url(publisher: str, name: str, version: str, platform: str | None) -> str:
+def build_url(publisher: str, name: str, version: str, platform: Optional[str]) -> str:
     """Construct the VS Code Marketplace download URL for an extension.
 
     Parameters
@@ -110,10 +111,10 @@ def download_extension(
     publisher: str,
     name: str,
     version: str,
-    platform: str | None,
+    platform: Optional[str],
     output_dir: Path,
     overwrite: bool = False,
-) -> tuple[bool, str]:
+) -> Tuple[bool, str]:
     """Download a single VS Code extension from the Marketplace.
 
     Attempts to fetch the platform-specific build first.  If the Marketplace
@@ -151,7 +152,7 @@ def download_extension(
         return True, f"[skip] {filename} (already exists)"
 
     # Try platform-specific build first; fall back to universal on HTTP 404.
-    urls_to_try: list[tuple[str, str]] = []
+    urls_to_try: List[Tuple[str, str]] = []
     if platform:
         urls_to_try.append((build_url(publisher, name, version, platform), "platform"))
     urls_to_try.append((build_url(publisher, name, version, None), "universal"))
@@ -231,7 +232,7 @@ def main() -> None:
     root_output = Path(args.output).resolve()
 
     # Create a subdirectory for each target platform.
-    platform_dirs: dict[str, Path] = {}
+    platform_dirs: Dict[str, Path] = {}
     for platform_id, folder_name in PLATFORMS:
         d = root_output / folder_name
         d.mkdir(parents=True, exist_ok=True)
@@ -262,12 +263,12 @@ def main() -> None:
         f"= {total_tasks} download task(s)  [workers: {args.workers}]\n"
     )
 
-    counters: dict[str, dict[str, int]] = {
+    counters: Dict[str, Dict[str, int]] = {
         folder_name: {"ok": 0, "fail": 0} for _, folder_name in PLATFORMS
     }
 
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures: dict[Future[tuple[bool, str]], str] = {}
+        futures: Dict[Future[Tuple[bool, str]], str] = {}
         for platform_id, folder_name in PLATFORMS:
             for p, n, v in extensions:
                 fut = executor.submit(

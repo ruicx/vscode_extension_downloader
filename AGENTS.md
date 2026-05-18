@@ -75,7 +75,7 @@ To add a new platform (e.g. `darwin-arm64`), append an entry to `PLATFORMS`.
 
 ## Code Conventions
 
-- **Python 3.10+** — uses `str | None` union syntax and `match` is available.
+- **Python 3.8+** — uses `List`, `Dict`, `Tuple`, `Optional` from `typing` for annotations.
 - **Type hints required** on all function signatures and non-trivial local variables
   (e.g. `extensions: list[tuple[str, str, str]] = []`, `futures: dict[Future[tuple[bool, str]], str]`).
 - **Numpy-style docstrings** on all public functions (`Parameters`, `Returns` sections).

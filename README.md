@@ -6,7 +6,7 @@ Useful for air-gapped environments or setting up a new machine without internet.
 
 ## Requirements
 
-- Python **3.10+** (uses `str | None` union syntax)
+- Python **3.8+**
 - No third-party packages — standard library only
 
 ## Quick Start
