@@ -13,10 +13,10 @@ Useful for air-gapped environments or setting up a new machine without internet.
 
 ```bash
 # Download everything into ./vsix_downloads/
-python downlaod.py
+python download.py
 
 # Use a custom output directory
-python downlaod.py -o ./visx
+python download.py -o ./visx
 ```
 
 Output structure:
@@ -45,13 +45,13 @@ and are tagged `(universal fallback)` in the console output.
 
 ```bash
 # Only Python-related extensions, 8 threads
-python downlaod.py --filter python -o ./visx --workers 8
+python download.py --filter python -o ./visx --workers 8
 
 # Overwrite all files (re-download)
-python downlaod.py -o ./visx --overwrite
+python download.py -o ./visx --overwrite
 
 # VS Code Insiders extensions (Windows)
-python downlaod.py --ext-dir "$env:USERPROFILE\.vscode-insiders\extensions"
+python download.py --ext-dir "$env:USERPROFILE\.vscode-insiders\extensions"
 ```
 
 ## Installing the Downloaded Extensions
@@ -70,7 +70,7 @@ bash install_extension.sh
 
 ## Adding More Platforms
 
-Edit the `PLATFORMS` list at the top of `downlaod.py`:
+Edit the `PLATFORMS` list at the top of `download.py`:
 
 ```python
 PLATFORMS: list[tuple[str | None, str]] = [

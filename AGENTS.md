@@ -10,13 +10,13 @@ targets, organised in separate subdirectories.
 
 | File | Purpose |
 |------|---------|
-| `downlaod.py` | Main script — discovery, download, CLI |
+| `download.py` | Main script — discovery, download, CLI |
 | `install_extension.ps1` | Batch-install downloaded `.vsix` files on Windows |
 | `install_extension.sh` | Batch-install downloaded `.vsix` files on Linux/macOS |
 | `visx/windows/` | Default output for Windows builds |
 | `visx/linux/` | Default output for Linux builds |
 
-> **Note:** The script filename is intentionally misspelled (`downlaod.py`).
+> **Note:** The script filename is intentionally misspelled (`download.py`).
 > Do **not** rename it.
 
 ---
@@ -25,19 +25,19 @@ targets, organised in separate subdirectories.
 
 ```bash
 # Download all extensions (default output: ./vsix_downloads/)
-python downlaod.py
+python download.py
 
 # Specify output directory
-python downlaod.py -o ./visx
+python download.py -o ./visx
 
 # Filter by keyword (case-insensitive match on publisher.name)
-python downlaod.py --filter python -o ./visx
+python download.py --filter python -o ./visx
 
 # Overwrite existing files; 8 concurrent threads
-python downlaod.py --overwrite --workers 8
+python download.py --overwrite --workers 8
 
 # Custom extensions directory (e.g. VS Code Insiders)
-python downlaod.py --ext-dir "$env:USERPROFILE\.vscode-insiders\extensions"
+python download.py --ext-dir "$env:USERPROFILE\.vscode-insiders\extensions"
 ```
 
 **No third-party dependencies** — standard library only (`json`, `urllib`,
