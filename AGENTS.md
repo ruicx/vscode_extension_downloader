@@ -1,5 +1,7 @@
 # VS Code Extension Bulk Downloader — Agent Instructions
 
+> User-facing documentation: [README.md](README.md)
+
 ## Project Overview
 
 Single-script Python tool that downloads all locally installed VS Code extensions
@@ -74,10 +76,14 @@ To add a new platform (e.g. `darwin-arm64`), append an entry to `PLATFORMS`.
 ## Code Conventions
 
 - **Python 3.10+** — uses `str | None` union syntax and `match` is available.
+- **Type hints required** on all function signatures and non-trivial local variables
+  (e.g. `extensions: list[tuple[str, str, str]] = []`, `futures: dict[Future[tuple[bool, str]], str]`).
 - **Numpy-style docstrings** on all public functions (`Parameters`, `Returns` sections).
 - **English-only** comments, docstrings, and `print` output.
 - Inline comments explain *why*, not *what*.
 - `# noqa: BLE001` suppresses broad-exception lint warnings on intentional catch-alls.
+
+See [README.md](README.md) for user-facing usage documentation.
 
 ---
 

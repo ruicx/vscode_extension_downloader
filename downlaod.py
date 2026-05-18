@@ -13,7 +13,7 @@ import argparse
 import urllib.request
 import urllib.error
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 
 MARKETPLACE_BASE_URL = (
@@ -60,7 +60,7 @@ def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
     if not ext_dir.exists():
         sys.exit(f"Error: extensions directory not found: {ext_dir}")
 
-    extensions = []
+    extensions: list[tuple[str, str, str]] = []
     for d in sorted(ext_dir.iterdir()):
         pkg = d / "package.json"
         if not d.is_dir() or not pkg.exists():
@@ -156,7 +156,7 @@ def download_extension(
         urls_to_try.append((build_url(publisher, name, version, platform), "platform"))
     urls_to_try.append((build_url(publisher, name, version, None), "universal"))
 
-    last_err = ""
+    last_err: str = ""
     for url, label in urls_to_try:
         try:
             req = urllib.request.Request(
@@ -267,7 +267,7 @@ def main() -> None:
     }
 
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures: dict = {}
+        futures: dict[Future[tuple[bool, str]], str] = {}
         for platform_id, folder_name in PLATFORMS:
             for p, n, v in extensions:
                 fut = executor.submit(
