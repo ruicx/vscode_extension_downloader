@@ -1,0 +1,1 @@
+Get-ChildItem -Filter *.vsix | ForEach-Object { code --install-extension $_.FullName }
