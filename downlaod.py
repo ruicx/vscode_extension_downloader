@@ -1,7 +1,9 @@
 """
-VS Code 扩展批量下载工具
-将当前已安装的 VS Code 扩展下载为 .vsix 文件到指定目录
-支持同时下载 Windows (win32-x64) 和 Linux (linux-x64) 版本，分目录存放
+VS Code Extension Bulk Downloader
+==================================
+Downloads all locally installed VS Code extensions as .vsix files.
+Supports simultaneous download of Windows (win32-x64) and Linux (linux-x64)
+builds, each stored in its own subdirectory.
 """
 
 import json
@@ -19,7 +21,7 @@ MARKETPLACE_BASE_URL = (
     "publishers/{publisher}/vsextensions/{extension}/{version}/vspackage"
 )
 
-# 支持的目标平台：(平台标识, 子目录名称)
+# Supported target platforms: (marketplace platform ID, output subdirectory name)
 PLATFORMS: list[tuple[str | None, str]] = [
     ("win32-x64", "windows"),
     ("linux-x64", "linux"),
@@ -27,17 +29,36 @@ PLATFORMS: list[tuple[str | None, str]] = [
 
 
 def default_ext_dir() -> Path:
-    """返回 VS Code 默认扩展安装目录。"""
+    """Return the default VS Code extensions directory for the current user.
+
+    Returns
+    -------
+    Path
+        ``~/.vscode/extensions`` resolved via ``USERPROFILE`` (Windows) or
+        ``HOME`` (Linux/macOS).
+    """
     return Path(os.environ.get("USERPROFILE", os.environ.get("HOME", "~"))) / ".vscode" / "extensions"
 
 
 def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
-    """
-    扫描 VS Code 扩展目录，读取每个扩展的 package.json 获取元信息。
-    返回 [(publisher, extension_name, version), ...]
+    """Scan a VS Code extensions directory and collect extension metadata.
+
+    Each extension subdirectory is expected to contain a ``package.json``
+    file with at least the ``publisher``, ``name``, and ``version`` fields.
+
+    Parameters
+    ----------
+    ext_dir : Path
+        Path to the VS Code extensions directory (e.g. ``~/.vscode/extensions``).
+
+    Returns
+    -------
+    list of tuple of (str, str, str)
+        A sorted list of ``(publisher, extension_name, version)`` tuples for
+        every successfully parsed extension.
     """
     if not ext_dir.exists():
-        sys.exit(f"错误：扩展目录不存在：{ext_dir}")
+        sys.exit(f"Error: extensions directory not found: {ext_dir}")
 
     extensions = []
     for d in sorted(ext_dir.iterdir()):
@@ -52,11 +73,31 @@ def get_installed_extensions(ext_dir: Path) -> list[tuple[str, str, str]]:
             if publisher and name and version:
                 extensions.append((publisher, name, version))
         except Exception as e:  # noqa: BLE001
-            print(f"  [跳过] {d.name}：无法解析 package.json（{e}）")
+            print(f"  [skip] {d.name}: failed to parse package.json ({e})")
     return extensions
 
 
 def build_url(publisher: str, name: str, version: str, platform: str | None) -> str:
+    """Construct the VS Code Marketplace download URL for an extension.
+
+    Parameters
+    ----------
+    publisher : str
+        Publisher identifier (e.g. ``ms-python``).
+    name : str
+        Extension name (e.g. ``python``).
+    version : str
+        Exact version string (e.g. ``2026.4.0``).
+    platform : str or None
+        Marketplace target platform string (e.g. ``win32-x64``, ``linux-x64``).
+        Pass ``None`` to request the universal package.
+
+    Returns
+    -------
+    str
+        Fully qualified download URL, with ``?targetPlatform=`` appended when
+        *platform* is not ``None``.
+    """
     base = MARKETPLACE_BASE_URL.format(
         publisher=publisher, extension=name, version=version
     )
@@ -73,23 +114,47 @@ def download_extension(
     output_dir: Path,
     overwrite: bool = False,
 ) -> tuple[bool, str]:
-    """
-    从 VS Code Marketplace 下载单个扩展（指定目标平台）。
-    若平台专属版本不存在（HTTP 404），自动回退下载通用版本。
-    返回 (成功与否, 消息)
+    """Download a single VS Code extension from the Marketplace.
+
+    Attempts to fetch the platform-specific build first.  If the Marketplace
+    responds with HTTP 404 (no platform-specific package exists), the function
+    automatically falls back to the universal build.
+
+    Parameters
+    ----------
+    publisher : str
+        Publisher identifier.
+    name : str
+        Extension name.
+    version : str
+        Exact version string.
+    platform : str or None
+        Target platform ID (e.g. ``win32-x64``).  ``None`` downloads the
+        universal package directly without a fallback attempt.
+    output_dir : Path
+        Directory where the ``.vsix`` file will be saved.
+    overwrite : bool, optional
+        When ``False`` (default), skip the download if the destination file
+        already exists.
+
+    Returns
+    -------
+    tuple of (bool, str)
+        A ``(success, message)`` pair.  *success* is ``True`` when the file
+        was written (or already existed), ``False`` on error.
     """
     platform_tag = f"-{platform}" if platform else ""
     filename = f"{publisher}.{name}-{version}{platform_tag}.vsix"
     dest = output_dir / filename
 
     if dest.exists() and not overwrite:
-        return True, f"[跳过] {filename}（文件已存在）"
+        return True, f"[skip] {filename} (already exists)"
 
-    # 优先尝试平台专属版本，失败则回退通用版本
+    # Try platform-specific build first; fall back to universal on HTTP 404.
     urls_to_try: list[tuple[str, str]] = []
     if platform:
-        urls_to_try.append((build_url(publisher, name, version, platform), f"平台版({platform})"))
-    urls_to_try.append((build_url(publisher, name, version, None), "通用版"))
+        urls_to_try.append((build_url(publisher, name, version, platform), "platform"))
+    urls_to_try.append((build_url(publisher, name, version, None), "universal"))
 
     last_err = ""
     for url, label in urls_to_try:
@@ -106,76 +171,82 @@ def download_extension(
 
             dest.write_bytes(content)
             size_kb = len(content) / 1024
-            fallback_note = "（通用版）" if platform and label == "通用版" else ""
-            return True, f"[完成] {filename}  ({size_kb:.1f} KB){fallback_note}"
+            fallback_note = " (universal fallback)" if platform and label == "universal" else ""
+            return True, f"[done] {filename}  ({size_kb:.1f} KB){fallback_note}"
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}: {e.reason}"
             if e.code == 404:
-                continue  # 平台版不存在，尝试下一个
+                continue  # platform build not available, try next URL
             break
         except urllib.error.URLError as e:
-            last_err = f"网络错误: {e.reason}"
+            last_err = f"network error: {e.reason}"
             break
         except Exception as e:  # noqa: BLE001
-            last_err = f"未知错误: {e}"
+            last_err = f"unexpected error: {e}"
             break
 
-    return False, f"[失败] {filename}  {last_err}"
+    return False, f"[fail] {filename}  {last_err}"
 
 
 def main() -> None:
+    """Entry point: parse arguments, discover extensions, and run downloads."""
     parser = argparse.ArgumentParser(
-        description="将已安装的 VS Code 扩展批量下载为 .vsix 文件（支持多平台）"
+        description=(
+            "Download installed VS Code extensions as .vsix files. "
+            "Windows and Linux builds are saved in separate subdirectories."
+        )
     )
     parser.add_argument(
         "-o",
         "--output",
         default="vsix_downloads",
-        help="根保存目录（默认：./vsix_downloads），windows/linux 版本分别存入子目录",
+        help="Root output directory (default: ./vsix_downloads). "
+             "Platform builds are placed in 'windows/' and 'linux/' subdirectories.",
     )
     parser.add_argument(
         "--ext-dir",
         default=None,
-        help="VS Code 扩展目录（默认：~/.vscode/extensions）",
+        help="VS Code extensions directory (default: ~/.vscode/extensions).",
     )
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="覆盖已存在的文件",
+        help="Overwrite existing .vsix files.",
     )
     parser.add_argument(
         "--workers",
         type=int,
         default=4,
-        help="并发下载线程数（默认：4）",
+        help="Number of concurrent download threads (default: 4).",
     )
     parser.add_argument(
         "--filter",
         metavar="KEYWORD",
-        help="只下载 publisher.name 中包含该关键字的扩展（不区分大小写）",
+        help="Only download extensions whose 'publisher.name' contains KEYWORD "
+             "(case-insensitive).",
     )
     args = parser.parse_args()
 
     ext_dir = Path(args.ext_dir).resolve() if args.ext_dir else default_ext_dir()
     root_output = Path(args.output).resolve()
 
-    # 为每个平台创建子目录
+    # Create a subdirectory for each target platform.
     platform_dirs: dict[str, Path] = {}
     for platform_id, folder_name in PLATFORMS:
         d = root_output / folder_name
         d.mkdir(parents=True, exist_ok=True)
         platform_dirs[platform_id] = d
 
-    print(f"扩展目录：{ext_dir}")
-    print(f"根保存目录：{root_output}")
+    print(f"Extensions directory : {ext_dir}")
+    print(f"Root output directory: {root_output}")
     for platform_id, folder_name in PLATFORMS:
         print(f"  ├─ {folder_name}/  ({platform_id})")
     print()
 
-    print("正在获取已安装的扩展列表…")
+    print("Scanning installed extensions...")
     extensions = get_installed_extensions(ext_dir)
     if not extensions:
-        sys.exit("未找到任何已安装的扩展。")
+        sys.exit("No installed extensions found.")
 
     if args.filter:
         kw = args.filter.lower()
@@ -183,11 +254,13 @@ def main() -> None:
             (p, n, v) for p, n, v in extensions if kw in f"{p}.{n}".lower()
         ]
         if not extensions:
-            sys.exit(f"没有扩展匹配关键字：{args.filter}")
+            sys.exit(f"No extensions matched the filter: {args.filter}")
 
     total_tasks = len(extensions) * len(PLATFORMS)
-    print(f"共找到 {len(extensions)} 个扩展 × {len(PLATFORMS)} 个平台 = {total_tasks} 个下载任务")
-    print(f"并发线程数：{args.workers}\n")
+    print(
+        f"Found {len(extensions)} extension(s) × {len(PLATFORMS)} platform(s) "
+        f"= {total_tasks} download task(s)  [workers: {args.workers}]\n"
+    )
 
     counters: dict[str, dict[str, int]] = {
         folder_name: {"ok": 0, "fail": 0} for _, folder_name in PLATFORMS
@@ -215,11 +288,11 @@ def main() -> None:
             else:
                 counters[folder_name]["fail"] += 1
 
-    print("\n--- 下载结果 ---")
+    print("\n--- Download summary ---")
     for _, folder_name in PLATFORMS:
         c = counters[folder_name]
-        print(f"  {folder_name:7s}：成功 {c['ok']} 个，失败 {c['fail']} 个")
-    print(f"\n文件保存在：{root_output}")
+        print(f"  {folder_name:7s}: {c['ok']} succeeded, {c['fail']} failed")
+    print(f"\nFiles saved to: {root_output}")
 
 
 if __name__ == "__main__":
