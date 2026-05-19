@@ -1,7 +1,7 @@
 # VS Code Extension Bulk Downloader
 
-Download all locally installed VS Code extensions as `.vsix` files — for both
-**Windows (`win32-x64`)** and **Linux (`linux-x64`)** targets — in one command.
+Download all locally installed VS Code extensions as `.vsix` files for both
+**Windows (`win32-x64`)** and **Linux (`linux-x64`)** targets in one command.
 Useful for air-gapped environments or setting up a new machine without internet.
 
 ## Requirements

@@ -57,6 +57,7 @@ output through Python's `subprocess` on Windows.
 ### Download Strategy
 
 For each extension × platform pair:
+
 1. Request `?targetPlatform=<platform>` from the Marketplace API.
 2. If HTTP 404, fall back to the universal package (no `targetPlatform`).
 3. File is named `publisher.name-version-platform.vsix` and written to
