@@ -224,4 +224,5 @@ __marimo__/
 .vscode
 
 # downloaded
-visx
+vsix_downloads
+*.vsix

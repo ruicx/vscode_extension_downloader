@@ -10,11 +10,21 @@ import json
 import sys
 import os
 import argparse
-import urllib.request
-import urllib.error
+import requests
+from collections import deque
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from typing import Dict, Deque, List, Optional, Tuple
+
+# Retry strategy applied to every session: 3 attempts with exponential back-off.
+# Covers transient SSL EOF errors, connection resets, and 5xx responses.
+# backoff_factor=1 waits 0 s, 1 s, 2 s between successive retries.
+_RETRY = Retry(
+    total=3,
+    backoff_factor=1,
+    status_forcelist=[429, 500, 502, 503, 504],
+)
 
 
 MARKETPLACE_BASE_URL = (
@@ -27,6 +37,9 @@ PLATFORMS: List[Tuple[Optional[str], str]] = [
     ("win32-x64", "windows"),
     ("linux-x64", "linux"),
 ]
+
+# Number of times a failed download task is re-queued before being counted as failed.
+MAX_TASK_RETRIES = 2
 
 
 def default_ext_dir() -> Path:
@@ -158,35 +171,44 @@ def download_extension(
     urls_to_try.append((build_url(publisher, name, version, None), "universal"))
 
     last_err: str = ""
+    last_url: str = ""
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=_RETRY))
+    session.mount("http://", HTTPAdapter(max_retries=_RETRY))
+    session.headers.update({
+        # "User-Agent": "Mozilla/5.0 (compatible; VSCodeExtDownloader/1.0)",
+        # "Accept": "application/octet-stream",
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Connection': 'keep-alive',
+        'Upgrade-Insecure-Requests': '1',
+        # 'Referer': 'https://www.google.com/' # 如果网站有防盗链机制，加上从哪个页面跳转过来的
+    })
     for url, label in urls_to_try:
+        last_url = url
         try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (compatible; VSCodeExtDownloader/1.0)",
-                    "Accept": "application/octet-stream",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=60) as response:
-                content = response.read()
-
-            dest.write_bytes(content)
-            size_kb = len(content) / 1024
+            response = session.get(url, timeout=60)
+            if response.status_code == 404:
+                last_err = "HTTP 404: Not Found"
+                continue  # platform build not available, try next URL
+            response.raise_for_status()
+            dest.write_bytes(response.content)
+            size_kb = len(response.content) / 1024
             fallback_note = " (universal fallback)" if platform and label == "universal" else ""
             return True, f"[done] {filename}  ({size_kb:.1f} KB){fallback_note}"
-        except urllib.error.HTTPError as e:
-            last_err = f"HTTP {e.code}: {e.reason}"
-            if e.code == 404:
-                continue  # platform build not available, try next URL
+        except requests.HTTPError as e:
+            last_err = f"HTTP {e.response.status_code}: {e.response.reason}"
             break
-        except urllib.error.URLError as e:
-            last_err = f"network error: {e.reason}"
+        except requests.RequestException as e:
+            last_err = f"network error: {e}"
             break
         except Exception as e:  # noqa: BLE001
             last_err = f"unexpected error: {e}"
             break
 
-    return False, f"[fail] {filename}  {last_err}"
+    return False, f"[fail] {filename}  {last_err}\n         url: {last_url}"
 
 
 def main() -> None:
@@ -213,12 +235,6 @@ def main() -> None:
         "--overwrite",
         action="store_true",
         help="Overwrite existing .vsix files.",
-    )
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=4,
-        help="Number of concurrent download threads (default: 4).",
     )
     parser.add_argument(
         "--filter",
@@ -260,35 +276,66 @@ def main() -> None:
     total_tasks = len(extensions) * len(PLATFORMS)
     print(
         f"Found {len(extensions)} extension(s) × {len(PLATFORMS)} platform(s) "
-        f"= {total_tasks} download task(s)  [workers: {args.workers}]\n"
+        f"= {total_tasks} download task(s)\n"
     )
+
+    # Write the full task list once before downloading starts.
+    tasks_log = root_output / "tasks.log"
+    with tasks_log.open("w", encoding="utf-8") as f:
+        for p, n, v in extensions:
+            f.write(f"{p}.{n}  {v}\n")
+    print(f"Task list  → {tasks_log}")
+
+    # Done log is written incrementally so partial results survive interruption.
+    done_log = root_output / "done.log"
 
     counters: Dict[str, Dict[str, int]] = {
         folder_name: {"ok": 0, "fail": 0} for _, folder_name in PLATFORMS
     }
 
-    with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures: Dict[Future[Tuple[bool, str]], str] = {}
-        for platform_id, folder_name in PLATFORMS:
-            for p, n, v in extensions:
-                fut = executor.submit(
-                    download_extension,
-                    p, n, v,
-                    platform_id,
-                    platform_dirs[platform_id],
-                    args.overwrite,
-                )
-                futures[fut] = folder_name
+    # Each queue entry: (publisher, name, version, platform_id, folder_name, retries_left)
+    # Failed tasks are re-appended to the tail up to MAX_TASK_RETRIES times.
+    Task = Tuple[str, str, str, Optional[str], str, int]
+    queue: deque[Task] = deque()
+    for platform_id, folder_name in PLATFORMS:
+        for p, n, v in extensions:
+            queue.append((p, n, v, platform_id, folder_name, MAX_TASK_RETRIES))
 
-        for future in as_completed(futures):
-            folder_name = futures[future]
-            ok, msg = future.result()
-            print(f"[{folder_name:7s}] {msg}")
+    done = 0
+    done_log_f = done_log.open("w", encoding="utf-8")
+    try:
+        while queue:
+            p, n, v, platform_id, folder_name, retries_left = queue.popleft()
+            ok, msg = download_extension(
+                p, n, v, platform_id, platform_dirs[platform_id], args.overwrite
+            )
             if ok:
+                done += 1
                 counters[folder_name]["ok"] += 1
+                print(f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}")
+                # Record only actual downloads (not skips) in the done log.
+                if msg.startswith("[done]"):
+                    done_log_f.write(msg.split()[1] + "\n")
+                    done_log_f.flush()
+            elif retries_left > 0:
+                # Re-queue at the tail so other tasks proceed first.
+                queue.append((p, n, v, platform_id, folder_name, retries_left - 1))
+                print(
+                    f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}"
+                    f"  (retry later, {retries_left} attempt(s) remaining)"
+                )
             else:
+                done += 1
                 counters[folder_name]["fail"] += 1
+                print(f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}")
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.", flush=True)
+        done_log_f.close()
+        sys.exit(130)
+    finally:
+        done_log_f.close()
 
+    print(f"Done log   → {done_log}")
     print("\n--- Download summary ---")
     for _, folder_name in PLATFORMS:
         c = counters[folder_name]

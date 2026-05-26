@@ -41,7 +41,7 @@ python download.py --ext-dir "$env:USERPROFILE\.vscode-insiders\extensions"
 ```
 
 **No third-party dependencies** — standard library only (`json`, `urllib`,
-`concurrent.futures`, `argparse`, `pathlib`).
+`concurrent.futures`, `argparse`, `pathlib`), plus [`requests`](https://pypi.org/project/requests/) for HTTP downloads.
 
 ---
 
