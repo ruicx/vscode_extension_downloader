@@ -1,347 +1,719 @@
-"""
-VS Code Extension Bulk Downloader
-==================================
-Downloads all locally installed VS Code extensions as .vsix files.
-Supports simultaneous download of Windows (win32-x64) and Linux (linux-x64)
-builds, each stored in its own subdirectory.
-"""
+"""Download a VS Code offline bundle for Windows x64 and Linux x64/ARM64."""
 
-import json
-import sys
-import os
+from __future__ import annotations
+
 import argparse
+import csv
+import gzip
+import hashlib
+import json
+import re
+import shutil
+import sys
+import tarfile
+import xml.etree.ElementTree as ET
+import zlib
+from collections import Counter, deque
+from collections.abc import Generator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from queue import SimpleQueue
+from tempfile import NamedTemporaryFile
+from typing import TextIO
+from zipfile import BadZipFile, ZipFile
+
 import requests
-from collections import deque
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from pathlib import Path
-from typing import Dict, Deque, List, Optional, Tuple
 
-# Retry strategy applied to every session: 3 attempts with exponential back-off.
-# Covers transient SSL EOF errors, connection resets, and 5xx responses.
-# backoff_factor=1 waits 0 s, 1 s, 2 s between successive retries.
-_RETRY = Retry(
-    total=3,
-    backoff_factor=1,
-    status_forcelist=[429, 500, 502, 503, 504],
-)
-
-
+UPDATE_URL = "https://update.code.visualstudio.com"
+GALLERY_URL = "https://marketplace.visualstudio.com/_apis/public/gallery"
 MARKETPLACE_BASE_URL = (
-    "https://marketplace.visualstudio.com/_apis/public/gallery/"
-    "publishers/{publisher}/vsextensions/{extension}/{version}/vspackage"
+    GALLERY_URL + "/publishers/{publisher}/vsextensions/{extension}/{version}/vspackage"
 )
-
-# Supported target platforms: (marketplace platform ID, output subdirectory name)
-PLATFORMS: List[Tuple[Optional[str], str]] = [
-    ("win32-x64", "windows"),
-    ("linux-x64", "linux"),
-]
-
-# Number of times a failed download task is re-queued before being counted as failed.
+PLATFORMS = (("win32-x64", "windows"), ("linux-x64", "linux"), ("linux-arm64", "linux-arm64"))
+UNIVERSAL_PLATFORMS = ("", "universal", "undefined")
+REMOTE_SSH = "ms-vscode-remote.remote-ssh"
+EXTENSION_ID = re.compile(r"[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*", re.IGNORECASE | re.ASCII)
+VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.-]+))?(?:\+[a-zA-Z0-9.-]+)?", re.ASCII)
 MAX_TASK_RETRIES = 2
 
 
+@dataclass(frozen=True)
+class Vsix:
+    """Describe a validated VSIX and its required or bundled extensions."""
+
+    platform: str
+    dependencies: tuple[str, ...]
+    dependency_warnings: tuple[str, ...] = ()
+
+
+class WrongPlatform(ValueError):
+    """Indicate that a VSIX was built for a different target platform."""
+
+
+class PackageUnavailable(ValueError):
+    """Indicate that neither the requested target nor a universal VSIX exists."""
+
+
 def default_ext_dir() -> Path:
-    """Return the default VS Code extensions directory for the current user.
+    """Return the current user's default VS Code extensions directory."""
+    return Path.home() / ".vscode" / "extensions"
 
-    Returns
-    -------
-    Path
-        ``~/.vscode/extensions`` resolved via ``USERPROFILE`` (Windows) or
-        ``HOME`` (Linux/macOS).
+
+def normalize_extension_id(value: object) -> str:
+    """Return a case-insensitive Marketplace ID that is safe to use in paths.
+
+    Raises
+    ------
+    ValueError
+        The value is not a Marketplace extension ID.
     """
-    return Path(os.environ.get("USERPROFILE", os.environ.get("HOME", "~"))) / ".vscode" / "extensions"
+    if not isinstance(value, str) or not EXTENSION_ID.fullmatch(value):
+        raise ValueError(f"invalid extension ID {value!r}")
+    return value.lower()
 
 
-def get_installed_extensions(ext_dir: Path) -> List[Tuple[str, str, str]]:
-    """Scan a VS Code extensions directory and collect extension metadata.
+def extension_record(extension_id: object, version: object) -> tuple[str, str]:
+    """Validate an extension ID and version and normalize the ID to lowercase.
 
-    Each extension subdirectory is expected to contain a ``package.json``
-    file with at least the ``publisher``, ``name``, and ``version`` fields.
+    Raises
+    ------
+    ValueError
+        The ID or version is missing or cannot be used in a package path.
+    """
+    identifier = normalize_extension_id(extension_id)
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise ValueError(f"invalid extension version {version!r} for {extension_id}")
+    return identifier, version
+
+
+def version_order(version: str) -> tuple[int, int, int, bool, tuple[tuple[int, int, str], ...]]:
+    """Order versions from directory scans, preferring releases at the same base version."""
+    match = VERSION.fullmatch(version)
+    assert match is not None
+    major, minor, patch, prerelease = match.groups()
+    identifiers = tuple(
+        (0, int(part), "") if part.isdecimal() else (1, 0, part)
+        for part in (prerelease or "").split(".")
+    )
+    return int(major), int(minor), int(patch), prerelease is None, identifiers
+
+
+def get_installed_extensions(ext_dir: Path) -> dict[str, str]:
+    """Find installed packages across profiles, preferring versions in the default index.
 
     Parameters
     ----------
     ext_dir : Path
-        Path to the VS Code extensions directory (e.g. ``~/.vscode/extensions``).
+        VS Code extensions directory.
 
     Returns
     -------
-    list of tuple of (str, str, str)
-        A sorted list of ``(publisher, extension_name, version)`` tuples for
-        every successfully parsed extension.
-    """
-    if not ext_dir.exists():
-        sys.exit(f"Error: extensions directory not found: {ext_dir}")
+    dict of str to str
+        Extension IDs and the versions to download for each target.
 
-    extensions: List[Tuple[str, str, str]] = []
-    for d in sorted(ext_dir.iterdir()):
-        pkg = d / "package.json"
-        if not d.is_dir() or not pkg.exists():
+    Raises
+    ------
+    OSError
+        The extensions directory cannot be read.
+    """
+    if not ext_dir.is_dir():
+        raise FileNotFoundError(f"extensions directory not found: {ext_dir}")
+    registered: dict[str, str] = {}
+    index_path = ext_dir / "extensions.json"
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(index, list):
+                raise ValueError("expected an array of installed extensions")
+            registered = dict(
+                extension_record(entry["identifier"]["id"], entry["version"])
+                for entry in index
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[warn] Could not read {index_path}: {exc}; scanning extension directories.")
+
+    obsolete: dict[str, object] = {}
+    obsolete_path = ext_dir / ".obsolete"
+    if obsolete_path.is_file():
+        try:
+            entries = json.loads(obsolete_path.read_text(encoding="utf-8-sig"))
+            if isinstance(entries, dict):
+                obsolete = entries
+        except (OSError, ValueError) as exc:
+            print(f"[warn] Could not read {obsolete_path}: {exc}")
+
+    extensions: dict[str, str] = {}
+    for package in sorted(ext_dir.glob("*/package.json")):
+        if obsolete.get(package.parent.name.lower()):
             continue
         try:
-            meta = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
-            publisher = meta.get("publisher", "").strip()
-            name = meta.get("name", "").strip()
-            version = meta.get("version", "").strip()
-            if publisher and name and version:
-                extensions.append((publisher, name, version))
-        except Exception as e:  # noqa: BLE001
-            print(f"  [skip] {d.name}: failed to parse package.json ({e})")
-    return extensions
+            meta = json.loads(package.read_text(encoding="utf-8-sig"))
+            extension_id, version = extension_record(
+                f"{meta['publisher']}.{meta['name']}", meta["version"]
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[skip] {package.parent.name}: {exc}")
+            continue
+        if extension_id not in extensions or version_order(version) > version_order(extensions[extension_id]):
+            extensions[extension_id] = version
+    return {**extensions, **registered}
 
 
-def build_url(publisher: str, name: str, version: str, platform: Optional[str]) -> str:
-    """Construct the VS Code Marketplace download URL for an extension.
+def build_url(publisher: str, name: str, version: str, platform: str | None) -> str:
+    """Build the Marketplace URL for the exact version and optional platform."""
+    url = MARKETPLACE_BASE_URL.format(publisher=publisher, extension=name, version=version)
+    return f"{url}?targetPlatform={platform}" if platform else url
 
-    Parameters
-    ----------
-    publisher : str
-        Publisher identifier (e.g. ``ms-python``).
-    name : str
-        Extension name (e.g. ``python``).
-    version : str
-        Exact version string (e.g. ``2026.4.0``).
-    platform : str or None
-        Marketplace target platform string (e.g. ``win32-x64``, ``linux-x64``).
-        Pass ``None`` to request the universal package.
 
-    Returns
-    -------
-    str
-        Fully qualified download URL, with ``?targetPlatform=`` appended when
-        *platform* is not ``None``.
+@contextmanager
+def staged_file(destination: Path) -> Generator[Path, None, None]:
+    """Publish a prepared file atomically in the destination directory."""
+    with NamedTemporaryFile(dir=destination.parent, prefix=".download-", suffix=".part", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        yield temporary
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def staged_download(
+    session: requests.Session, url: str, destination: Path
+) -> Generator[Path, None, None]:
+    """Stream to a temporary file and publish it after the caller's validation.
+
+    Raises
+    ------
+    requests.RequestException
+        The request or response failed.
+    OSError
+        The temporary or final file could not be written.
     """
-    base = MARKETPLACE_BASE_URL.format(
-        publisher=publisher, extension=name, version=version
-    )
-    if platform:
-        base += f"?targetPlatform={platform}"
-    return base
+    with staged_file(destination) as temporary:
+        with session.get(url, stream=True, timeout=(15, 60)) as response:
+            response.raise_for_status()
+            with temporary.open("wb") as stream:
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    stream.write(chunk)
+        yield temporary
+
+
+def read_vsix(path: Path, extension_id: str, version: str, platform: str) -> Vsix:
+    """Check package identity and platform and read declared extension dependencies.
+
+    Raises
+    ------
+    ValueError
+        The file is malformed or its extension ID or version differs.
+    WrongPlatform
+        The file is a platform-specific build for a different target.
+    """
+    try:
+        with ZipFile(path) as archive:
+            manifest = json.loads(archive.read("extension/package.json"))
+            identity = ET.fromstring(archive.read("extension.vsixmanifest")).find(
+                "./{*}Metadata/{*}Identity"
+            )
+            if identity is None:
+                raise ValueError("missing VSIX Identity element")
+            package_record = extension_record(
+                f"{manifest['publisher']}.{manifest['name']}", manifest["version"]
+            )
+            vsix_record = extension_record(
+                f"{identity.get('Publisher')}.{identity.get('Id')}", identity.get("Version")
+            )
+            if package_record != (extension_id, version) or vsix_record != package_record:
+                raise ValueError(
+                    f"expected {extension_id}@{version}, got package {package_record} and VSIX {vsix_record}"
+                )
+            actual_platform = identity.get("TargetPlatform", "").lower()
+            if actual_platform != platform and actual_platform not in UNIVERSAL_PLATFORMS:
+                raise WrongPlatform(f"received {actual_platform} instead of {platform}")
+            bad_member = archive.testzip()
+            if bad_member:
+                raise ValueError(f"damaged VSIX member: {bad_member}")
+        dependencies: list[str] = []
+        warnings: list[str] = []
+        for key in ("extensionDependencies", "extensionPack"):
+            entries = manifest.get(key, [])
+            if not isinstance(entries, list):
+                warnings.append(f"invalid {key}: expected an array")
+                continue
+            for dependency in entries:
+                try:
+                    dependencies.append(normalize_extension_id(dependency))
+                except ValueError as exc:
+                    warnings.append(f"{key}: {exc}")
+        return Vsix(actual_platform, tuple(dependencies), tuple(warnings))
+    except (BadZipFile, ET.ParseError, KeyError, TypeError, RuntimeError, zlib.error) as exc:
+        raise ValueError(f"invalid VSIX: {exc}") from exc
 
 
 def download_extension(
-    publisher: str,
-    name: str,
+    session: requests.Session,
+    extension_id: str,
     version: str,
-    platform: Optional[str],
-    output_dir: Path,
-    overwrite: bool = False,
-) -> Tuple[bool, str]:
-    """Download a single VS Code extension from the Marketplace.
+    platform: str,
+    destination: Path,
+    overwrite: bool,
+) -> tuple[str, Vsix]:
+    """Download a platform build or universal fallback and validate cached packages.
 
-    Attempts to fetch the platform-specific build first.  If the Marketplace
-    responds with HTTP 404 (no platform-specific package exists), the function
-    automatically falls back to the universal build.
+    Raises
+    ------
+    ValueError
+        Neither download yielded a valid package for the requested target.
+    requests.RequestException
+        The Marketplace request failed.
+    OSError
+        The file could not be read or written.
+    """
+    if destination.is_file() and not overwrite:
+        try:
+            return "cached", read_vsix(destination, extension_id, version, platform)
+        except ValueError:
+            pass
 
-    Parameters
-    ----------
-    publisher : str
-        Publisher identifier.
-    name : str
-        Extension name.
-    version : str
-        Exact version string.
-    platform : str or None
-        Target platform ID (e.g. ``win32-x64``).  ``None`` downloads the
-        universal package directly without a fallback attempt.
-    output_dir : Path
-        Directory where the ``.vsix`` file will be saved.
-    overwrite : bool, optional
-        When ``False`` (default), skip the download if the destination file
-        already exists.
+    publisher, name = extension_id.split(".")
+    errors: list[str] = []
+    for target in (platform, None):
+        url = build_url(publisher, name, version, target)
+        try:
+            with staged_download(session, url, destination) as temporary:
+                package = read_vsix(temporary, extension_id, version, platform)
+            return "downloaded", package
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            errors.append(f"{target or 'universal'}: HTTP 404")
+        except WrongPlatform as exc:
+            errors.append(f"{target or 'universal'}: {exc}")
+    raise PackageUnavailable("; ".join(errors))
+
+
+def latest_extension_version(
+    session: requests.Session, extension_id: str, platform: str
+) -> str:
+    """Resolve an unpinned extension to its newest stable build for the target.
+
+    Raises
+    ------
+    ValueError
+        Marketplace metadata contains no stable build for this platform.
+    requests.RequestException
+        The Marketplace query failed.
+    """
+    criteria = [
+        {"filterType": 7, "value": extension_id},
+        {"filterType": 8, "value": "Microsoft.VisualStudio.Code"},
+    ]
+    # IncludeVersions (1) and IncludeVersionProperties (16) expose prerelease metadata.
+    with session.post(
+        f"{GALLERY_URL}/extensionquery",
+        json={"filters": [{"criteria": criteria, "pageSize": 1}], "flags": 17},
+        headers={"Accept": "application/json;api-version=7.1-preview.1"},
+        timeout=(15, 60),
+    ) as response:
+        response.raise_for_status()
+        data = response.json()
+    for result in data.get("results", []):
+        for extension in result.get("extensions", []):
+            for build in extension.get("versions", []):
+                target = build.get("targetPlatform") or ""
+                if target != platform and target not in UNIVERSAL_PLATFORMS:
+                    continue
+                if any(
+                    entry.get("key") == "Microsoft.VisualStudio.Code.PreRelease"
+                    and entry.get("value") == "true"
+                    for entry in build.get("properties", [])
+                ):
+                    continue
+                return extension_record(extension_id, build.get("version"))[1]
+    raise PackageUnavailable(f"no stable Marketplace build for {platform}")
+
+
+def vscode_build(session: requests.Session, client_dir: Path) -> tuple[str, str, str]:
+    """Pin the output directory to one official Windows Stable version and commit.
 
     Returns
     -------
-    tuple of (bool, str)
-        A ``(success, message)`` pair.  *success* is ``True`` when the file
-        was written (or already existed), ``False`` on error.
+    tuple of str
+        Product version, exact commit ID, and installer SHA-256.
     """
-    platform_tag = f"-{platform}" if platform else ""
-    filename = f"{publisher}.{name}-{version}{platform_tag}.vsix"
-    dest = output_dir / filename
-
-    if dest.exists() and not overwrite:
-        return True, f"[skip] {filename} (already exists)"
-
-    # Try platform-specific build first; fall back to universal on HTTP 404.
-    urls_to_try: List[Tuple[str, str]] = []
-    if platform:
-        urls_to_try.append((build_url(publisher, name, version, platform), "platform"))
-    urls_to_try.append((build_url(publisher, name, version, None), "universal"))
-
-    last_err: str = ""
-    last_url: str = ""
-    session = requests.Session()
-    session.mount("https://", HTTPAdapter(max_retries=_RETRY))
-    session.mount("http://", HTTPAdapter(max_retries=_RETRY))
-    session.headers.update({
-        # "User-Agent": "Mozilla/5.0 (compatible; VSCodeExtDownloader/1.0)",
-        # "Accept": "application/octet-stream",
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Connection': 'keep-alive',
-        'Upgrade-Insecure-Requests': '1',
-        # 'Referer': 'https://www.google.com/' # 如果网站有防盗链机制，加上从哪个页面跳转过来的
-    })
-    for url, label in urls_to_try:
-        last_url = url
-        try:
-            response = session.get(url, timeout=60)
-            if response.status_code == 404:
-                last_err = "HTTP 404: Not Found"
-                continue  # platform build not available, try next URL
+    metadata_path = client_dir / "build.json"
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    else:
+        with session.get(
+            f"{UPDATE_URL}/api/update/win32-x64-user/stable/latest", timeout=(15, 60)
+        ) as response:
             response.raise_for_status()
-            dest.write_bytes(response.content)
-            size_kb = len(response.content) / 1024
-            fallback_note = " (universal fallback)" if platform and label == "universal" else ""
-            return True, f"[done] {filename}  ({size_kb:.1f} KB){fallback_note}"
-        except requests.HTTPError as e:
-            last_err = f"HTTP {e.response.status_code}: {e.response.reason}"
-            break
-        except requests.RequestException as e:
-            last_err = f"network error: {e}"
-            break
-        except Exception as e:  # noqa: BLE001
-            last_err = f"unexpected error: {e}"
-            break
+            metadata = response.json()
+    if not isinstance(metadata, dict):
+        raise ValueError("expected a VS Code build metadata object")
+    version = metadata.get("productVersion")
+    commit = metadata.get("version")
+    digest = metadata.get("sha256hash")
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise ValueError("invalid VS Code version")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("invalid VS Code version or commit")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid VS Code installer SHA-256")
+    if not metadata_path.is_file():
+        with staged_file(metadata_path) as temporary:
+            temporary.write_text(
+                json.dumps({"productVersion": version, "version": commit, "sha256hash": digest}, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+    return version, commit, digest
 
-    return False, f"[fail] {filename}  {last_err}\n         url: {last_url}"
+
+def validate_vscode_file(path: Path, target: str, commit: str, digest: str | None) -> set[str]:
+    """Verify a VS Code artifact and return built-in extension IDs from Server packages.
+
+    Raises
+    ------
+    ValueError
+        The file has an incorrect checksum, architecture, commit, or archive payload.
+    """
+    if digest:
+        sha256 = hashlib.sha256()
+        with path.open("rb") as installer:
+            for chunk in iter(lambda: installer.read(256 * 1024), b""):
+                sha256.update(chunk)
+        if sha256.hexdigest() != digest:
+            raise ValueError("installer SHA-256 mismatch")
+        return set()
+
+    is_server = target.startswith("server-")
+    executable = "node" if is_server else "code"
+    required = {executable, "bin/code-server", "product.json"} if is_server else {executable}
+    machine = 183 if target.endswith("arm64") else 62
+    builtins: set[str] = set()
+    try:
+        with gzip.open(path, "rb") as compressed:
+            with tarfile.open(fileobj=compressed, mode="r|") as archive:
+                for member in archive:
+                    parts = PurePosixPath(member.name).parts
+                    parts = parts[1:] if is_server else parts
+                    name = "/".join(parts)
+                    is_extension = len(parts) == 3 and parts[0] == "extensions" and parts[2] == "package.json"
+                    if name not in required and not is_extension:
+                        continue
+                    stream = archive.extractfile(member) if member.isfile() else None
+                    if stream is None:
+                        continue
+                    with stream:
+                        if name == executable:
+                            header = stream.read(20)
+                            if not header.startswith(b"\x7fELF\x02\x01") or int.from_bytes(header[18:20], "little") != machine:
+                                raise ValueError(f"unexpected executable architecture for {target}")
+                        elif name == "product.json":
+                            product = json.load(stream)
+                            if not isinstance(product, dict) or product.get("commit") != commit:
+                                raise ValueError(f"Server commit does not match {commit}")
+                        elif is_extension:
+                            package = json.load(stream)
+                            builtins.add(normalize_extension_id(f"{package['publisher']}.{package['name']}"))
+                    required.discard(name)
+            # Read to the gzip trailer, which verifies the entire stream's CRC and size.
+            while compressed.read(256 * 1024):
+                pass
+    except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error, KeyError, TypeError) as exc:
+        raise ValueError(f"invalid .tar.gz: {exc}") from exc
+    if required:
+        raise ValueError(f"missing archive members: {', '.join(sorted(required))}")
+    return builtins
 
 
-def main() -> None:
-    """Entry point: parse arguments, discover extensions, and run downloads."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Download installed VS Code extensions as .vsix files. "
-            "Windows and Linux builds are saved in separate subdirectories."
+def local_windows_builtins(commit: str) -> tuple[set[str], set[str]]:
+    """Return Windows built-ins and those that can satisfy remote dependencies."""
+    command = shutil.which("code") if sys.platform == "win32" else None
+    if command is None:
+        return set(), set()
+    install = Path(command).resolve().parent.parent
+    for root in (install, install / commit[:10]):
+        app = root / "resources" / "app"
+        try:
+            product = json.loads((app / "product.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(product, dict) or product.get("commit") != commit:
+            continue
+        installed: set[str] = set()
+        available_remotely: set[str] = set()
+        for manifest in (app / "extensions").glob("*/package.json"):
+            try:
+                package = json.loads(manifest.read_text(encoding="utf-8-sig"))
+                extension_id = normalize_extension_id(f"{package['publisher']}.{package['name']}")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            installed.add(extension_id)
+            if package.get("api") == "none" or not (package.get("main") or package.get("browser")):
+                available_remotely.add(extension_id)
+        return installed, available_remotely
+    return set(), set()
+
+
+def download_vscode(
+    session: requests.Session, output: Path, overwrite: bool
+) -> tuple[int, dict[str, set[str]], set[str]]:
+    """Fetch one Windows installer and the matching Server and CLI for both architectures.
+
+    Returns
+    -------
+    tuple
+        Failed artifact count, bundled extension IDs by platform, and Windows
+        built-ins that can satisfy a remote dependency.
+    """
+    client_dir = output / "client"
+    client_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        version, commit, digest = vscode_build(session, client_dir)
+    except (OSError, ValueError, requests.RequestException) as exc:
+        print(f"[failed] VS Code build metadata: {exc}")
+        return 5, {}, set()
+
+    print(f"VS Code Stable {version} ({commit})")
+    windows_builtins, shared_client_builtins = local_windows_builtins(commit)
+    builtins = {"win32-x64": windows_builtins}
+    artifacts: list[tuple[str, Path, str | None]] = [
+        ("win32-x64-user", client_dir / f"VSCodeUserSetup-x64-{version}.exe", digest)
+    ]
+    for arch in ("x64", "arm64"):
+        platform = f"linux-{arch}"
+        directory = output / "server" / platform
+        artifacts.extend([
+            (f"server-{platform}", directory / f"vscode-server-{platform}-{commit}.tar.gz", None),
+            (f"cli-alpine-{arch}", directory / f"vscode-cli-{platform}-{commit}.tar.gz", None),
+        ])
+
+    failures = 0
+    for target, destination, checksum in artifacts:
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            packages: set[str] | None = None
+            if destination.is_file() and not overwrite:
+                try:
+                    packages = validate_vscode_file(destination, target, commit, checksum)
+                except ValueError:
+                    pass
+            status = "cached"
+            if packages is None:
+                url = f"{UPDATE_URL}/commit:{commit}/{target}/stable"
+                with staged_download(session, url, destination) as temporary:
+                    packages = validate_vscode_file(temporary, target, commit, checksum)
+                status = "downloaded"
+            if target.startswith("server-"):
+                builtins[target[len("server-"):]] = packages
+            print(f"[{status}] {destination.relative_to(output)}")
+        except (OSError, ValueError, requests.RequestException) as exc:
+            failures += 1
+            print(f"[failed] {destination.relative_to(output)}: {exc}")
+    return failures, builtins, shared_client_builtins
+
+
+def retryable(error: requests.RequestException) -> bool:
+    """Return whether a network failure or transient HTTP error can be retried."""
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        status = error.response.status_code
+        return status == 429 or 500 <= status < 600
+    return True
+
+
+def download_session() -> requests.Session:
+    """Create an HTTP session that retries transient failures on idempotent requests."""
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+    return session
+
+
+def download_extensions(
+    output: Path,
+    installed: dict[str, str],
+    builtins: dict[str, set[str]],
+    shared_client_builtins: set[str],
+    selected: list[str],
+    overwrite: bool,
+    workers: int,
+    tasks_log: TextIO,
+    done_log: TextIO,
+) -> int:
+    """Resolve and download selected extensions and their transitive dependencies.
+
+    Returns
+    -------
+    int
+        Number of failed extension and platform pairs.
+    """
+    tasks = csv.writer(tasks_log, delimiter="\t", lineterminator="\n")
+    tasks.writerow(("platform", "id", "version", "status", "file", "detail"))
+    folders = dict(PLATFORMS)
+    queue: deque[tuple[str, str, int]] = deque()
+    seen: dict[str, set[str]] = {}
+    counts: dict[str, Counter[str]] = {}
+    for platform, folder in PLATFORMS:
+        (output / folder).mkdir(parents=True, exist_ok=True)
+        roots = [REMOTE_SSH, *selected] if platform == "win32-x64" else selected
+        seen[platform] = set(roots)
+        counts[platform] = Counter()
+        queue.extend((platform, extension_id, MAX_TASK_RETRIES) for extension_id in dict.fromkeys(roots))
+
+    sessions: SimpleQueue[requests.Session] = SimpleQueue()
+
+    def fetch_version(
+        session: requests.Session, platform: str, extension_id: str, version: str
+    ) -> tuple[str, str, str, Vsix]:
+        """Fetch one exact extension version and return its bundle-relative path."""
+        file = f"{folders[platform]}/{extension_id}-{version}-{platform}.vsix"
+        status, package = download_extension(
+            session, extension_id, version, platform, output / file, overwrite
         )
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        default="vsix_downloads",
-        help="Root output directory (default: ./vsix_downloads). "
-             "Platform builds are placed in 'windows/' and 'linux/' subdirectories.",
-    )
-    parser.add_argument(
-        "--ext-dir",
-        default=None,
-        help="VS Code extensions directory (default: ~/.vscode/extensions).",
-    )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite existing .vsix files.",
-    )
-    parser.add_argument(
-        "--filter",
-        metavar="KEYWORD",
-        help="Only download extensions whose 'publisher.name' contains KEYWORD "
-             "(case-insensitive).",
+        return version, file, status, package
+
+    def fetch(platform: str, extension_id: str) -> tuple[str, str, str, Vsix]:
+        """Try the installed version first, then a stable build if that target is missing."""
+        session = sessions.get()
+        try:
+            version = installed.get(extension_id)
+            if version is None:
+                version = latest_extension_version(session, extension_id, platform)
+                return fetch_version(session, platform, extension_id, version)
+            try:
+                return fetch_version(session, platform, extension_id, version)
+            except PackageUnavailable as unavailable:
+                try:
+                    fallback = latest_extension_version(session, extension_id, platform)
+                except PackageUnavailable as exc:
+                    raise PackageUnavailable(f"{unavailable}; {exc}") from exc
+                if fallback == version:
+                    raise
+                return fetch_version(session, platform, extension_id, fallback)
+        finally:
+            sessions.put(session)
+
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=workers) as executor:
+        for _ in range(workers):
+            sessions.put(stack.enter_context(download_session()))
+        pending: dict[Future[tuple[str, str, str, Vsix]], tuple[str, str, int]] = {}
+        while queue or pending:
+            while queue and len(pending) < workers:
+                job = queue.popleft()
+                pending[executor.submit(fetch, job[0], job[1])] = job
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for completed in finished:
+                platform, extension_id, retries_left = pending.pop(completed)
+                version = installed.get(extension_id, "")
+                file = ""
+                try:
+                    version, file, status, package = completed.result()
+                except requests.RequestException as exc:
+                    if retries_left and retryable(exc):
+                        queue.append((platform, extension_id, retries_left - 1))
+                        print(f"[retry] {platform} {extension_id}: {exc}")
+                        continue
+                    status, detail = "failed", str(exc)
+                except (OSError, ValueError) as exc:
+                    status, detail = "failed", str(exc)
+                else:
+                    detail = "universal" if package.platform in UNIVERSAL_PLATFORMS else package.platform
+                    source_version = installed.get(extension_id)
+                    if source_version and source_version != version:
+                        detail += f"; stable fallback for installed version {source_version}"
+                    if package.dependency_warnings:
+                        detail = "; ".join((detail, *package.dependency_warnings))
+                    for dependency in package.dependencies:
+                        if dependency in seen[platform]:
+                            continue
+                        seen[platform].add(dependency)
+                        if dependency in builtins.get(platform, ()):
+                            tasks.writerow((platform, dependency, "", "bundled", "", "included with VS Code"))
+                        elif dependency in shared_client_builtins:
+                            tasks.writerow((platform, dependency, "", "client-bundled", "", "included with Windows VS Code"))
+                        else:
+                            queue.append((platform, dependency, MAX_TASK_RETRIES))
+
+                tasks.writerow((platform, extension_id, version, status, file, detail))
+                tasks_log.flush()
+                if status == "downloaded":
+                    done_log.write(f"{file}\n")
+                    done_log.flush()
+                counts[platform][status] += 1
+                print(f"[{status}] {platform} {extension_id}@{version or '?'}: {detail}")
+    for platform, summary in counts.items():
+        print(
+            f"{platform}: {summary['downloaded']} downloaded, "
+            f"{summary['cached']} cached, {summary['failed']} failed"
+        )
+    return sum(summary["failed"] for summary in counts.values())
+
+
+def main() -> int:
+    """Parse options, prepare a pinned offline bundle, and report missing files."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-o", "--output", default="vsix_downloads", help="Bundle output directory.")
+    parser.add_argument("--ext-dir", type=Path, help="Extensions directory (default: ~/.vscode/extensions).")
+    parser.add_argument("--overwrite", action="store_true", help="Replace cached downloads after validation.")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent VSIX downloads (default: 8).")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--filter", metavar="KEYWORD", help="Filter installed extension IDs by substring.")
+    selection.add_argument(
+        "--extension", action="append", metavar="ID", help="Choose an extension by ID. May be repeated."
     )
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
 
-    ext_dir = Path(args.ext_dir).resolve() if args.ext_dir else default_ext_dir()
-    root_output = Path(args.output).resolve()
-
-    # Create a subdirectory for each target platform.
-    platform_dirs: Dict[str, Path] = {}
-    for platform_id, folder_name in PLATFORMS:
-        d = root_output / folder_name
-        d.mkdir(parents=True, exist_ok=True)
-        platform_dirs[platform_id] = d
-
-    print(f"Extensions directory : {ext_dir}")
-    print(f"Root output directory: {root_output}")
-    for platform_id, folder_name in PLATFORMS:
-        print(f"  ├─ {folder_name}/  ({platform_id})")
-    print()
-
-    print("Scanning installed extensions...")
-    extensions = get_installed_extensions(ext_dir)
-    if not extensions:
-        sys.exit("No installed extensions found.")
-
-    if args.filter:
-        kw = args.filter.lower()
-        extensions = [
-            (p, n, v) for p, n, v in extensions if kw in f"{p}.{n}".lower()
-        ]
-        if not extensions:
-            sys.exit(f"No extensions matched the filter: {args.filter}")
-
-    total_tasks = len(extensions) * len(PLATFORMS)
-    print(
-        f"Found {len(extensions)} extension(s) × {len(PLATFORMS)} platform(s) "
-        f"= {total_tasks} download task(s)\n"
-    )
-
-    # Write the full task list once before downloading starts.
-    tasks_log = root_output / "tasks.log"
-    with tasks_log.open("w", encoding="utf-8") as f:
-        for p, n, v in extensions:
-            f.write(f"{p}.{n}  {v}\n")
-    print(f"Task list  → {tasks_log}")
-
-    # Done log is written incrementally so partial results survive interruption.
-    done_log = root_output / "done.log"
-
-    counters: Dict[str, Dict[str, int]] = {
-        folder_name: {"ok": 0, "fail": 0} for _, folder_name in PLATFORMS
-    }
-
-    # Each queue entry: (publisher, name, version, platform_id, folder_name, retries_left)
-    # Failed tasks are re-appended to the tail up to MAX_TASK_RETRIES times.
-    Task = Tuple[str, str, str, Optional[str], str, int]
-    queue: deque[Task] = deque()
-    for platform_id, folder_name in PLATFORMS:
-        for p, n, v in extensions:
-            queue.append((p, n, v, platform_id, folder_name, MAX_TASK_RETRIES))
-
-    done = 0
-    done_log_f = done_log.open("w", encoding="utf-8")
+    ext_dir = args.ext_dir or default_ext_dir()
     try:
-        while queue:
-            p, n, v, platform_id, folder_name, retries_left = queue.popleft()
-            ok, msg = download_extension(
-                p, n, v, platform_id, platform_dirs[platform_id], args.overwrite
-            )
-            if ok:
-                done += 1
-                counters[folder_name]["ok"] += 1
-                print(f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}")
-                # Record only actual downloads (not skips) in the done log.
-                if msg.startswith("[done]"):
-                    done_log_f.write(msg.split()[1] + "\n")
-                    done_log_f.flush()
-            elif retries_left > 0:
-                # Re-queue at the tail so other tasks proceed first.
-                queue.append((p, n, v, platform_id, folder_name, retries_left - 1))
-                print(
-                    f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}"
-                    f"  (retry later, {retries_left} attempt(s) remaining)"
-                )
-            else:
-                done += 1
-                counters[folder_name]["fail"] += 1
-                print(f"[{done}/{total_tasks}] [{folder_name:7s}] {msg}")
-    except KeyboardInterrupt:
-        print("\nInterrupted by user.", flush=True)
-        done_log_f.close()
-        sys.exit(130)
-    finally:
-        done_log_f.close()
+        installed = get_installed_extensions(ext_dir)
+    except OSError as exc:
+        if args.ext_dir is not None or not args.extension:
+            parser.error(str(exc))
+        installed = {}
 
-    print(f"Done log   → {done_log}")
-    print("\n--- Download summary ---")
-    for _, folder_name in PLATFORMS:
-        c = counters[folder_name]
-        print(f"  {folder_name:7s}: {c['ok']} succeeded, {c['fail']} failed")
-    print(f"\nFiles saved to: {root_output}")
+    if args.extension:
+        try:
+            selected = [normalize_extension_id(value) for value in args.extension]
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        keyword = (args.filter or "").lower()
+        selected = sorted(extension_id for extension_id in installed if keyword in extension_id)
+        if not selected:
+            parser.error("no installed extensions matched the selection")
+
+    output = Path(args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    print(f"Extensions directory: {ext_dir}")
+    print(f"Selected extensions: {len(set(selected))}")
+    print(f"Bundle directory: {output}")
+    with download_session() as session:
+        artifact_failures, builtins, shared_client_builtins = download_vscode(
+            session, output, args.overwrite
+        )
+    with (output / "tasks.log").open(
+        "w", encoding="utf-8", newline=""
+    ) as tasks_log, (output / "done.log").open("w", encoding="utf-8") as done_log:
+        extension_failures = download_extensions(
+            output, installed, builtins, shared_client_builtins, selected, args.overwrite,
+            args.workers, tasks_log, done_log,
+        )
+    print(f"Bundle summary: {artifact_failures} VS Code artifacts and {extension_failures} VSIX tasks failed.")
+    return int(bool(artifact_failures or extension_failures))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.", flush=True)
+        sys.exit(130)
