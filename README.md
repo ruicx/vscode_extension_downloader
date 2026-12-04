@@ -72,38 +72,43 @@ bundle with dependencies selected from the current Marketplace.
 
 ## Install on the offline network
 
-1. Run the Windows installer from `client/`. Open a new PowerShell window
-   and run `code --version`. The second line is the commit used in the remote
-   archive filenames.
-2. Install the Remote - SSH VSIX and its bundle members from `windows/`.
-   Supply a local VSIX path for each package. On recent VS Code releases,
-   `code --do-not-include-pack-dependencies --install-extension <path-to-vsix>`
-   lets you install each file explicitly. Install the Windows-side extensions
-   you want to use in the same way.
-3. Use `uname -m` on each SSH host. Copy both files from `server/linux-x64/`
-   to an `x86_64` host, or from `server/linux-arm64/` to an `aarch64` host.
-   Preinstall as the same Linux user that will connect over SSH. The commands
-   below use the default Stable install location with Remote - SSH's
-   **Use Exec Server** setting enabled.
+### Windows development machine
 
-```bash
-# Run in the directory holding both archives. Use linux-arm64 on aarch64.
-platform=linux-x64
-commit=COMMIT_FROM_CODE_VERSION
-root="$HOME/.vscode-server"
-server_dir="$root/cli/servers/Stable-$commit/server"
-mkdir -p "$server_dir"
-tar -xzf "vscode-server-$platform-$commit.tar.gz" --strip-components=1 -C "$server_dir"
-cli_dir=$(mktemp -d)
-tar -xzf "vscode-cli-$platform-$commit.tar.gz" -C "$cli_dir"
-install -m 755 "$cli_dir/code" "$root/code-$commit"
-test -x "$root/code-$commit" && test -x "$server_dir/bin/code-server"
+Run the installer in `client/` and open a new PowerShell window. Run the
+following command with the script and bundle in the current directory.
+
+```powershell
+.\install_extension.ps1 -BundlePath .\vsix_downloads
 ```
 
-4. Connect with Remote - SSH. In that window, use **Extensions: Install from
-   VSIX…** for the workspace extensions, choosing files from `linux/` or
-   `linux-arm64/`. Copy any separately declared dependencies and install them
-   from the bundle as well.
+The script checks the installed Windows x64 VS Code against
+`client/build.json`. It installs the Windows VSIX entries from `tasks.log`,
+including Remote - SSH and the extensions available for local projects, into
+the default VS Code profile.
+
+### Linux SSH host
+
+Copy `install_extension.sh` and the bundle to each host. To reduce the
+transfer, keep `tasks.log`, `client/build.json`, the host's two archives
+under `server/`, and its VSIX folder (`linux/` for x86_64 or
+`linux-arm64/` for ARM64). Run the script with Bash and Python 3.8 or newer
+as the user who will connect through Remote - SSH.
+
+```bash
+bash install_extension.sh ./vsix_downloads
+```
+
+The script detects the host architecture and preinstalls the matching Server
+and CLI under `~/.vscode-server` for the default **Use Exec Server** mode.
+It uses that Server to install workspace extensions before the first VS Code
+connection. Extensions that prefer the local UI, browser-only extensions, and
+packages that contribute only themes, icons, keybindings, or snippets normally
+stay on the client. Language packs can install on both sides.
+
+Both scripts read the current download manifest, use bundled VSIX files for
+dependencies, and verify the installed versions. A newer version already
+installed can cause a version mismatch report because the scripts use VS Code's
+default downgrade protection.
 
 Ubuntu 20.04, 22.04, 24.04, and openEuler 22 use the same archives for a given
 architecture. Check the [Linux prerequisites](https://code.visualstudio.com/docs/remote/linux)
