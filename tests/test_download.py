@@ -52,8 +52,82 @@ class DownloadTests(unittest.TestCase):
             expected = (metadata["productVersion"], metadata["version"], metadata["sha256hash"])
             self.assertEqual(download.vscode_build(session, client), expected)
             self.assertEqual(download.vscode_build(session, client), expected)
-            self.assertEqual(json.loads((client / "build.json").read_text(encoding="utf-8")), metadata)
-        session.get.assert_called_once()
+            pinned = json.loads((client / "build.json").read_text(encoding="utf-8"))
+            self.assertEqual(pinned, {**metadata, "installerTarget": "win32-x64"})
+        session.get.assert_called_once_with(
+            f"{download.UPDATE_URL}/api/update/win32-x64/stable/latest", timeout=(15, 60)
+        )
+
+    def test_download_modes_only_run_requested_work(self) -> None:
+        """Keep unrelated files intact and default to downloading both sets."""
+        for mode, expect_vscode, expect_extensions in (
+            (None, True, True),
+            ("all", True, True),
+            ("vscode", True, False),
+            ("extensions", False, True),
+        ):
+            with self.subTest(mode=mode), TemporaryDirectory() as temporary:
+                output = Path(temporary).resolve()
+                tasks = output / "tasks.log"
+                done = output / "done.log"
+                for log in (tasks, done):
+                    log.write_text("previous run", encoding="utf-8")
+                args = ["download.py", "--output", str(output)]
+                if mode is not None:
+                    args.extend(("--mode", mode))
+                with patch("sys.argv", args), patch.object(
+                    download, "get_installed_extensions", return_value={"sample.lint": "1.0.0"}
+                ) as discover, patch.object(
+                    download, "download_vscode", return_value=(0, {}, set())
+                ) as vscode, patch.object(
+                    download, "cached_vscode_builtins", return_value=({}, set())
+                ) as cached, patch.object(
+                    download, "download_extensions", return_value=0
+                ) as extensions:
+                    self.assertEqual(download.main(), 0)
+                self.assertEqual(vscode.called, expect_vscode)
+                self.assertEqual(discover.called, expect_extensions)
+                self.assertEqual(extensions.called, expect_extensions)
+                self.assertEqual(cached.called, mode == "extensions")
+                if expect_extensions:
+                    self.assertEqual(extensions.call_args.args[4], ["sample.lint"])
+                else:
+                    for log in (tasks, done):
+                        self.assertEqual(log.read_text(encoding="utf-8"), "previous run")
+
+    def test_legacy_bundle_uses_system_installer_for_same_commit(self) -> None:
+        """Replace the User Installer digest while preserving the pinned commit."""
+        legacy = {"productVersion": "1.2.3", "version": "a" * 40, "sha256hash": "b" * 64}
+        system = {**legacy, "sha256hash": "c" * 64}
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value.__enter__.return_value.json.return_value = system
+        with TemporaryDirectory() as temporary:
+            client = Path(temporary)
+            path = client / "build.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(download.vscode_build(session, client), ("1.2.3", "a" * 40, "c" * 64))
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {**system, "installerTarget": "win32-x64"},
+            )
+        session.get.assert_called_once_with(
+            f"{download.UPDATE_URL}/api/versions/commit:{'a' * 40}/win32-x64/stable",
+            timeout=(15, 60),
+        )
+
+    def test_legacy_bundle_keeps_metadata_if_system_commit_differs(self) -> None:
+        """Reject metadata for a different commit before updating the bundle."""
+        legacy = {"productVersion": "1.2.3", "version": "a" * 40, "sha256hash": "b" * 64}
+        session = MagicMock(spec=requests.Session)
+        response = session.get.return_value.__enter__.return_value
+        response.json.return_value = {**legacy, "version": "c" * 40}
+        with TemporaryDirectory() as temporary:
+            client = Path(temporary)
+            path = client / "build.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not match the pinned"):
+                download.vscode_build(session, client)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), legacy)
 
     def test_profile_scan_includes_other_profiles_and_preserves_default_version(self) -> None:
         """Include additional profile packages and ignore obsolete directories."""

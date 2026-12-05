@@ -29,6 +29,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 UPDATE_URL = "https://update.code.visualstudio.com"
+WINDOWS_INSTALLER_TARGET = "win32-x64"
 GALLERY_URL = "https://marketplace.visualstudio.com/_apis/public/gallery"
 MARKETPLACE_BASE_URL = (
     GALLERY_URL + "/publishers/{publisher}/vsextensions/{extension}/{version}/vspackage"
@@ -338,7 +339,7 @@ def latest_extension_version(
 
 
 def vscode_build(session: requests.Session, client_dir: Path) -> tuple[str, str, str]:
-    """Pin the output directory to one official Windows Stable version and commit.
+    """Pin the Windows System Installer and upgrade metadata from older bundles.
 
     Returns
     -------
@@ -346,12 +347,21 @@ def vscode_build(session: requests.Session, client_dir: Path) -> tuple[str, str,
         Product version, exact commit ID, and installer SHA-256.
     """
     metadata_path = client_dir / "build.json"
-    if metadata_path.is_file():
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    else:
-        with session.get(
-            f"{UPDATE_URL}/api/update/win32-x64-user/stable/latest", timeout=(15, 60)
-        ) as response:
+    has_metadata = metadata_path.is_file()
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if has_metadata else {}
+    if not isinstance(metadata, dict):
+        raise ValueError("expected a VS Code build metadata object")
+    pinned = (metadata.get("productVersion"), metadata.get("version")) if has_metadata else None
+    refresh = metadata.get("installerTarget") != WINDOWS_INSTALLER_TARGET
+    if refresh:
+        if pinned is not None:
+            pinned_commit = pinned[1]
+            if not isinstance(pinned_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", pinned_commit):
+                raise ValueError("invalid pinned VS Code commit")
+            url = f"{UPDATE_URL}/api/versions/commit:{pinned_commit}/{WINDOWS_INSTALLER_TARGET}/stable"
+        else:
+            url = f"{UPDATE_URL}/api/update/{WINDOWS_INSTALLER_TARGET}/stable/latest"
+        with session.get(url, timeout=(15, 60)) as response:
             response.raise_for_status()
             metadata = response.json()
     if not isinstance(metadata, dict):
@@ -365,11 +375,20 @@ def vscode_build(session: requests.Session, client_dir: Path) -> tuple[str, str,
         raise ValueError("invalid VS Code version or commit")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("invalid VS Code installer SHA-256")
-    if not metadata_path.is_file():
+    if pinned is not None and (version, commit) != pinned:
+        raise ValueError("System Installer metadata does not match the pinned VS Code build")
+    if refresh:
         with staged_file(metadata_path) as temporary:
             temporary.write_text(
-                json.dumps({"productVersion": version, "version": commit, "sha256hash": digest}, indent=2)
-                + "\n",
+                json.dumps(
+                    {
+                        "productVersion": version,
+                        "version": commit,
+                        "sha256hash": digest,
+                        "installerTarget": WINDOWS_INSTALLER_TARGET,
+                    },
+                    indent=2,
+                ) + "\n",
                 encoding="utf-8",
             )
     return version, commit, digest
@@ -433,19 +452,29 @@ def validate_vscode_file(path: Path, target: str, commit: str, digest: str | Non
     return builtins
 
 
-def local_windows_builtins(commit: str) -> tuple[set[str], set[str]]:
-    """Return Windows built-ins and those that can satisfy remote dependencies."""
+def local_windows_builtins(commit: str | None) -> tuple[set[str], set[str]]:
+    """Read built-ins from the pinned Windows build or the local editor without a pin."""
     command = shutil.which("code") if sys.platform == "win32" else None
     if command is None:
         return set(), set()
     install = Path(command).resolve().parent.parent
-    for root in (install, install / commit[:10]):
+    if commit is None:
+        versioned = sorted(
+            (folder for folder in install.glob("??????????") if re.fullmatch(r"[0-9a-f]{10}", folder.name)),
+            key=lambda folder: folder.stat().st_mtime,
+            reverse=True,
+        )
+    else:
+        versioned = [install / commit[:10]]
+    for root in (install, *versioned):
         app = root / "resources" / "app"
         try:
             product = json.loads((app / "product.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(product, dict) or product.get("commit") != commit:
+        if not isinstance(product, dict) or not isinstance(product.get("commit"), str):
+            continue
+        if commit is not None and product["commit"] != commit:
             continue
         installed: set[str] = set()
         available_remotely: set[str] = set()
@@ -460,6 +489,42 @@ def local_windows_builtins(commit: str) -> tuple[set[str], set[str]]:
                 available_remotely.add(extension_id)
         return installed, available_remotely
     return set(), set()
+
+
+def cached_vscode_builtins(output: Path) -> tuple[dict[str, set[str]], set[str]]:
+    """Read available runtime inventories for an extensions-only download.
+
+    Notes
+    -----
+    A fresh output directory can use the locally installed Windows editor.
+    Existing Server archives are validated locally without contacting the
+    update service.
+    """
+    metadata_path = output / "client" / "build.json"
+    commit: str | None = None
+    if metadata_path.is_file():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            value = metadata.get("version") if isinstance(metadata, dict) else None
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+                raise ValueError("invalid pinned VS Code commit")
+            commit = value
+        except (OSError, ValueError) as exc:
+            print(f"[warn] Could not read cached VS Code metadata: {exc}")
+
+    windows, shared = local_windows_builtins(commit)
+    builtins = {WINDOWS_INSTALLER_TARGET: windows}
+    if commit is not None:
+        for platform, _ in PLATFORMS:
+            if not platform.startswith("linux-"):
+                continue
+            archive = output / "server" / platform / f"vscode-server-{platform}-{commit}.tar.gz"
+            if archive.is_file():
+                try:
+                    builtins[platform] = validate_vscode_file(archive, f"server-{platform}", commit, None)
+                except (OSError, ValueError) as exc:
+                    print(f"[warn] Could not read built-ins from {archive.name}: {exc}")
+    return builtins, shared
 
 
 def download_vscode(
@@ -485,7 +550,7 @@ def download_vscode(
     windows_builtins, shared_client_builtins = local_windows_builtins(commit)
     builtins = {"win32-x64": windows_builtins}
     artifacts: list[tuple[str, Path, str | None]] = [
-        ("win32-x64-user", client_dir / f"VSCodeUserSetup-x64-{version}.exe", digest)
+        (WINDOWS_INSTALLER_TARGET, client_dir / f"VSCodeSetup-x64-{version}.exe", digest)
     ]
     for arch in ("x64", "arm64"):
         platform = f"linux-{arch}"
@@ -638,6 +703,8 @@ def download_extensions(
                             tasks.writerow((platform, dependency, "", "bundled", "", "included with VS Code"))
                         elif dependency in shared_client_builtins:
                             tasks.writerow((platform, dependency, "", "client-bundled", "", "included with Windows VS Code"))
+                        elif platform not in builtins and dependency in builtins.get(WINDOWS_INSTALLER_TARGET, ()):
+                            tasks.writerow((platform, dependency, "", "runtime", "", "VS Code built-in; check on target Server"))
                         else:
                             queue.append((platform, dependency, MAX_TASK_RETRIES))
 
@@ -660,6 +727,10 @@ def main() -> int:
     """Parse options, prepare a pinned offline bundle, and report missing files."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", default="vsix_downloads", help="Bundle output directory.")
+    parser.add_argument(
+        "--mode", choices=("all", "vscode", "extensions"), default="all",
+        help="Download both (default), only VS Code and Server/CLI, or only extensions.",
+    )
     parser.add_argument("--ext-dir", type=Path, help="Extensions directory (default: ~/.vscode/extensions).")
     parser.add_argument("--overwrite", action="store_true", help="Replace cached downloads after validation.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent VSIX downloads (default: 8).")
@@ -669,37 +740,45 @@ def main() -> int:
         "--extension", action="append", metavar="ID", help="Choose an extension by ID. May be repeated."
     )
     args = parser.parse_args()
-    if args.workers < 1:
-        parser.error("--workers must be at least 1")
-
-    ext_dir = args.ext_dir or default_ext_dir()
-    try:
-        installed = get_installed_extensions(ext_dir)
-    except OSError as exc:
-        if args.ext_dir is not None or not args.extension:
-            parser.error(str(exc))
-        installed = {}
-
-    if args.extension:
+    installed: dict[str, str] = {}
+    selected: list[str] = []
+    if args.mode != "vscode":
+        if args.workers < 1:
+            parser.error("--workers must be at least 1")
+        ext_dir = args.ext_dir or default_ext_dir()
         try:
-            selected = [normalize_extension_id(value) for value in args.extension]
-        except ValueError as exc:
-            parser.error(str(exc))
-    else:
-        keyword = (args.filter or "").lower()
-        selected = sorted(extension_id for extension_id in installed if keyword in extension_id)
-        if not selected:
-            parser.error("no installed extensions matched the selection")
+            installed = get_installed_extensions(ext_dir)
+        except OSError as exc:
+            if args.ext_dir is not None or not args.extension:
+                parser.error(str(exc))
+
+        if args.extension:
+            try:
+                selected = [normalize_extension_id(value) for value in args.extension]
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            keyword = (args.filter or "").lower()
+            selected = sorted(extension_id for extension_id in installed if keyword in extension_id)
+            if not selected:
+                parser.error("no installed extensions matched the selection")
+        print(f"Extensions directory: {ext_dir}")
+        print(f"Selected extensions: {len(set(selected))}")
 
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    print(f"Extensions directory: {ext_dir}")
-    print(f"Selected extensions: {len(set(selected))}")
     print(f"Bundle directory: {output}")
-    with download_session() as session:
-        artifact_failures, builtins, shared_client_builtins = download_vscode(
-            session, output, args.overwrite
-        )
+    artifact_failures = 0
+    if args.mode == "extensions":
+        builtins, shared_client_builtins = cached_vscode_builtins(output)
+    else:
+        with download_session() as session:
+            artifact_failures, builtins, shared_client_builtins = download_vscode(
+                session, output, args.overwrite
+            )
+        if args.mode == "vscode":
+            print(f"Bundle summary: {artifact_failures} VS Code artifacts failed.")
+            return int(bool(artifact_failures))
     with (output / "tasks.log").open(
         "w", encoding="utf-8", newline=""
     ) as tasks_log, (output / "done.log").open("w", encoding="utf-8") as done_log:
@@ -707,7 +786,10 @@ def main() -> int:
             output, installed, builtins, shared_client_builtins, selected, args.overwrite,
             args.workers, tasks_log, done_log,
         )
-    print(f"Bundle summary: {artifact_failures} VS Code artifacts and {extension_failures} VSIX tasks failed.")
+    if args.mode == "extensions":
+        print(f"Bundle summary: {extension_failures} VSIX tasks failed.")
+    else:
+        print(f"Bundle summary: {artifact_failures} VS Code artifacts and {extension_failures} VSIX tasks failed.")
     return int(bool(artifact_failures or extension_failures))
 
 

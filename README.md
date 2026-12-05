@@ -1,6 +1,6 @@
 # VS Code Offline Bundle
 
-Prepare the Windows x64 editor, Linux x64 and ARM64 Remote - SSH runtimes,
+Prepare the Windows x64 System Installer, Linux x64 and ARM64 Remote - SSH runtimes,
 and VSIX files on an internet-connected computer. Copy the output directory to
 the offline network.
 
@@ -13,6 +13,11 @@ python -m pip install requests
 python download.py
 ```
 
+`--mode all` is the default. Use `--mode vscode` to prepare the Windows
+System Installer and both Linux Server and CLI pairs. Use `--mode extensions`
+to prepare VSIX files and their task logs. You can run the two modes separately
+with the same output directory to build one offline bundle.
+
 The default selection includes installed extensions across local VS Code
 profiles. The downloader follows the extension pack members and dependencies
 declared in each VSIX and tries the installed versions first. It selects a
@@ -21,6 +26,12 @@ target or a dependency is missing from the source profiles. The Windows bundle
 always includes Remote - SSH and its extension pack members.
 
 ```powershell
+# Download the installer and Server/CLI files
+python download.py --mode vscode
+
+# Download extensions and their dependencies
+python download.py --mode extensions
+
 # Change the output directory
 python download.py -o ./offline
 
@@ -44,7 +55,7 @@ python download.py --overwrite
 vsix_downloads/
 ├── client/
 │   ├── build.json            # Pinned Stable version, commit, and installer SHA-256
-│   └── VSCodeUserSetup-x64-<version>.exe
+│   └── VSCodeSetup-x64-<version>.exe
 ├── server/
 │   ├── linux-x64/            # Server and Remote - SSH CLI archives
 │   └── linux-arm64/          # Server and Remote - SSH CLI archives
@@ -55,11 +66,14 @@ vsix_downloads/
 └── done.log                  # Relative paths downloaded during this run
 ```
 
-The first run selects the current Stable build and pins it in
-`client/build.json`. Later runs use the same commit for the client, Server,
-and remote CLI. Choose a new output directory to prepare a newer build. A
-nonzero exit status means at least one requested artifact failed. The
+The first run that downloads VS Code selects the current Stable build and pins
+it in `client/build.json`. Later runs use the same commit for the client, Server,
+and remote CLI. Rerun the downloader to add the System Installer to an older
+bundle at its pinned commit. Choose a new output directory to prepare a newer
+build. A nonzero exit status means at least one requested artifact failed. The
 `file` column in `tasks.log` lists the VSIX files validated for the current run.
+In extensions-only mode, the log can also record a known built-in dependency
+to check on the target Server when its archive is unavailable locally.
 
 VSIX filenames use `publisher.name-version-target.vsix`, where the target
 is the requested platform. The `detail` column records whether the file is a
@@ -74,8 +88,9 @@ bundle with dependencies selected from the current Marketplace.
 
 ### Windows development machine
 
-Run the installer in `client/` and open a new PowerShell window. Run the
-following command with the script and bundle in the current directory.
+Run `VSCodeSetup-x64-<version>.exe` from `client/` with administrator
+permissions. Then open PowerShell as the user who will use VS Code and run
+the following command from the directory containing the script and bundle.
 
 ```powershell
 .\install_extension.ps1 -BundlePath .\vsix_downloads
