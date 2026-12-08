@@ -1,11 +1,8 @@
-# 本机 VS Code 默认配置的已安装插件
+# 本机 VS Code 插件的离线下载清单
 # 按主要用途分组，每个插件 ID 只列一次。
 
 # AI 编程助手与 MCP
-google.gemini-cli-vscode-ide-companion
 johnny-zhao.oai-compatible-copilot
-ms-azuretools.vscode-azure-github-copilot
-ms-azuretools.vscode-azure-mcp-server
 
 # Python 开发
 astral-sh.ty
@@ -25,33 +22,21 @@ njqdev.vscode-python-typehint
 akiramiyakoda.cppincludeguard
 cheshirekow.cmake-format
 cschlosser.doxdocgen
-fredericbonnet.cmake-test-adapter
 galarius.vscode-opencl
 jeff-hykin.better-cpp-syntax
-llvm-vs-code-extensions.vscode-clangd
 maelvalais.autoconf
 ms-vscode.cmake-tools
 ms-vscode.cpp-devtools
 ms-vscode.cpptools
-ms-vscode.cpptools-extension-pack
 ms-vscode.makefile-tools
 mshr-h.veriloghdl
 nvidia.nsight-vscode-edition
-tqchen.ffi-navigator
 xaver.clang-format
 
-# Java、Go 与 Rust
-golang.go
-redhat.java
+# Rust
 rust-lang.rust-analyzer
-vscjava.vscode-java-debug
-vscjava.vscode-java-dependency
-vscjava.vscode-java-pack
-vscjava.vscode-java-test
-vscjava.vscode-maven
 
 # 前端开发与网页预览
-anseki.vscode-color
 bianxianyang.htmlplay
 bierner.color-info
 dbaeumer.vscode-eslint
@@ -78,36 +63,29 @@ timonwong.shellcheck
 
 # Jupyter、数据科学与科学计算
 affenwiesel.matlab-formatter
-google.colab
 ms-toolsai.jupyter
 ms-toolsai.jupyter-keymap
 ms-toolsai.jupyter-renderers
 ms-toolsai.vscode-jupyter-cell-tags
 ms-toolsai.vscode-jupyter-slideshow
-reditorsupport.r
-reditorsupport.r-syntax
 skyran.matlab-snippets
 vincent-templier.vscode-netron
 
 # 数据库、表格与 Office 文件
 cweijan.dbclient-jdbc
-cweijan.vscode-database-client2
 cweijan.vscode-office
 grapecity.gc-excelviewer
 mechatroner.rainbow-csv
-randomfractalsinc.vscode-data-preview
 
 # Markdown、reStructuredText 与文档编辑
 bierner.markdown-checkbox
 bierner.markdown-emoji
-bierner.markdown-mermaid
 bierner.markdown-preview-github-styles
 csholmq.excel-to-markdown-table
 darkriszty.markdown-table-prettify
 davidanson.vscode-markdownlint
 lextudio.restructuredtext
 ms-vscode.wordcount
-mushan.vscode-paste-image
 shd101wyy.markdown-preview-enhanced
 streetsidesoftware.code-spell-checker
 telesoho.vscode-markdown-paste-image
@@ -118,14 +96,10 @@ yzhang.markdown-all-in-one
 # LaTeX 与文献引用
 cheyanneshariat.overcite-vscode
 james-yu.latex-workshop
-raykr.zotex
 
 # 图表、图片与代码截图
 efanzh.graphviz-preview
 kisstkondoros.vscode-gutter-preview
-pnp.polacode
-robertz.code-snapshot
-stephanvs.dot
 subframe7536.codeimg
 theumletteam.umlet
 tintinweb.graphviz-interactive-preview
@@ -140,7 +114,6 @@ github.vscode-github-actions
 github.vscode-pull-request-github
 maixiaojie.git-emoji
 mhutchie.git-graph
-ms-vscode.azure-repos
 ms-vscode.remote-repositories
 ryu1kn.partial-diff
 ultram4rine.vscode-choosealicense
@@ -149,23 +122,13 @@ ultram4rine.vscode-choosealicense
 docker.docker
 ms-azuretools.vscode-azureresourcegroups
 ms-azuretools.vscode-containers
-ms-azuretools.vscode-docker
 ms-vscode-remote.remote-containers
 ms-vscode-remote.remote-ssh
 ms-vscode-remote.remote-ssh-edit
 ms-vscode-remote.remote-wsl
-ms-vscode-remote.vscode-remote-extensionpack
 ms-vscode.remote-explorer
 ms-vscode.remote-server
 ms-vsliveshare.vsliveshare
-
-# 测试、覆盖率与代码运行
-formulahendry.code-runner
-hbenl.vscode-test-explorer
-markis.code-coverage
-ms-vscode.test-adapter-converter
-qameta.allure-vscode
-ryanluker.vscode-coverage-gutters
 
 # 编辑效率与文本处理
 aaron-bond.better-comments
@@ -209,5 +172,4 @@ pkief.material-icon-theme
 shalldie.background
 teabyii.ayu
 vscode-icons-team.vscode-icons
-vscodevim.vim
 wesbos.theme-cobalt2
