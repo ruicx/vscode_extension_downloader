@@ -119,13 +119,18 @@ def installed_versions() -> set[str]:
 
 selected: dict[str, Path] = {}
 seen: set[str] = set()
-with (root / "tasks.log").open(encoding="utf-8", newline="") as stream:
-    for row in csv.DictReader(stream, delimiter="\t"):
+tasks_path = root / "tasks.csv"
+delimiter = ","
+if not tasks_path.exists():
+    tasks_path = root / "tasks.log"
+    delimiter = "\t"
+with tasks_path.open(encoding="utf-8", newline="") as stream:
+    for row in csv.DictReader(stream, delimiter=delimiter):
         if row["platform"] != platform:
             continue
         extension_id, version = row["id"], row["version"]
         if row["status"] == "failed":
-            sys.exit(f"The {platform} bundle has a failed download for {extension_id}. See tasks.log.")
+            sys.exit(f"The {platform} bundle has a failed download for {extension_id}. See {tasks_path.name}.")
         if row["status"] not in ("cached", "downloaded"):
             continue
 
@@ -136,19 +141,19 @@ with (root / "tasks.log").open(encoding="utf-8", newline="") as stream:
             or row["file"] != expected
             or extension_id.lower() in seen
         ):
-            sys.exit(f"Invalid or duplicate package entry for {extension_id} in tasks.log.")
+            sys.exit(f"Invalid or duplicate package entry for {extension_id} in {tasks_path.name}.")
         seen.add(extension_id.lower())
 
         with ZipFile(root / expected) as archive:
             manifest = json.loads(archive.read("extension/package.json"))
         identity = f"{manifest['publisher']}.{manifest['name']}".lower()
         if identity != extension_id.lower() or manifest["version"] != version:
-            sys.exit(f"VSIX identity does not match tasks.log: {expected}.")
+            sys.exit(f"VSIX identity does not match {tasks_path.name}: {expected}.")
         if use_on_server(identity, manifest):
             selected[f"{identity}@{version.lower()}"] = root / expected
 
 if not seen:
-    sys.exit(f"No {platform} packages found in tasks.log.")
+    sys.exit(f"No {platform} packages found in {tasks_path.name}.")
 if not selected:
     print(f"The bundle contains no workspace packages for {platform}.")
     sys.exit(0)

@@ -17,17 +17,23 @@ if ($LASTEXITCODE -ne 0 -or $version.Count -lt 3 -or
     throw ("Install the matching Windows x64 VS Code from client/ (commit {0})." -f $build.version)
 }
 
+$manifest = 'tasks.csv'
+$delimiter = [char]','
+if (!(Test-Path -LiteralPath (Join-Path $bundle $manifest))) {
+    $manifest = 'tasks.log'
+    $delimiter = [char]9
+}
 $packages = @(
-    Import-Csv -LiteralPath (Join-Path $bundle 'tasks.log') -Delimiter ([char]9) |
+    Import-Csv -LiteralPath (Join-Path $bundle $manifest) -Delimiter $delimiter -Encoding UTF8 |
         Where-Object platform -eq 'win32-x64'
 )
 $failed = @($packages | Where-Object status -eq 'failed')
 if ($failed.Count) {
-    throw ("The Windows bundle has failed downloads for {0}. See tasks.log." -f ($failed.id -join ', '))
+    throw ("The Windows bundle has failed downloads for {0}. See {1}." -f ($failed.id -join ', '), $manifest)
 }
 $packages = @($packages | Where-Object status -in 'cached', 'downloaded')
 if (!$packages.Count) {
-    throw 'No Windows x64 packages found in tasks.log.'
+    throw "No Windows x64 packages found in ${manifest}."
 }
 
 $seen = @{}
@@ -37,7 +43,7 @@ foreach ($package in $packages) {
     if ($package.id -notmatch '^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$' -or
         $package.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?$' -or
         $package.file -ne $expected -or $seen.ContainsKey($package.id)) {
-        throw ("Invalid or duplicate package entry for {0} in tasks.log." -f $name)
+        throw "Invalid or duplicate package entry for $name in ${manifest}."
     }
     if (!(Test-Path -LiteralPath (Join-Path $bundle $expected) -PathType Leaf)) {
         throw ("Missing package {0}." -f $expected)

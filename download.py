@@ -609,7 +609,7 @@ def download_extensions(
     selected: list[str],
     overwrite: bool,
     workers: int,
-    tasks_log: TextIO,
+    tasks_csv: TextIO,
     done_log: TextIO,
 ) -> int:
     """Resolve and download selected extensions and their transitive dependencies.
@@ -619,7 +619,7 @@ def download_extensions(
     int
         Number of failed extension and platform pairs.
     """
-    tasks = csv.writer(tasks_log, delimiter="\t", lineterminator="\n")
+    tasks = csv.writer(tasks_csv)
     tasks.writerow(("platform", "id", "version", "status", "file", "detail"))
     folders = dict(PLATFORMS)
     queue: deque[tuple[str, str, int]] = deque()
@@ -709,7 +709,7 @@ def download_extensions(
                             queue.append((platform, dependency, MAX_TASK_RETRIES))
 
                 tasks.writerow((platform, extension_id, version, status, file, detail))
-                tasks_log.flush()
+                tasks_csv.flush()
                 if status == "downloaded":
                     done_log.write(f"{file}\n")
                     done_log.flush()
@@ -739,22 +739,37 @@ def main() -> int:
     selection.add_argument(
         "--extension", action="append", metavar="ID", help="Choose an extension by ID. May be repeated."
     )
+    selection.add_argument(
+        "--extension-file", type=Path, metavar="FILE",
+        help="Read one extension ID per line from a UTF-8 file, ignoring # comments.",
+    )
     args = parser.parse_args()
     installed: dict[str, str] = {}
     selected: list[str] = []
     if args.mode != "vscode":
         if args.workers < 1:
             parser.error("--workers must be at least 1")
+        extension_ids: list[str] = args.extension or []
+        if args.extension_file is not None:
+            try:
+                lines = args.extension_file.read_text(encoding="utf-8-sig").splitlines()
+            except (OSError, UnicodeError) as exc:
+                parser.error(f"Could not read extension list {args.extension_file}: {exc}")
+            entries = (line.partition("#")[0].strip() for line in lines)
+            extension_ids = [entry for entry in entries if entry]
+            if not extension_ids:
+                parser.error(f"Extension list is empty: {args.extension_file}")
+
         ext_dir = args.ext_dir or default_ext_dir()
         try:
             installed = get_installed_extensions(ext_dir)
         except OSError as exc:
-            if args.ext_dir is not None or not args.extension:
+            if args.ext_dir is not None or not extension_ids:
                 parser.error(str(exc))
 
-        if args.extension:
+        if extension_ids:
             try:
-                selected = [normalize_extension_id(value) for value in args.extension]
+                selected = [normalize_extension_id(value) for value in extension_ids]
             except ValueError as exc:
                 parser.error(str(exc))
         else:
@@ -779,12 +794,12 @@ def main() -> int:
         if args.mode == "vscode":
             print(f"Bundle summary: {artifact_failures} VS Code artifacts failed.")
             return int(bool(artifact_failures))
-    with (output / "tasks.log").open(
+    with (output / "tasks.csv").open(
         "w", encoding="utf-8", newline=""
-    ) as tasks_log, (output / "done.log").open("w", encoding="utf-8") as done_log:
+    ) as tasks_csv, (output / "done.log").open("w", encoding="utf-8") as done_log:
         extension_failures = download_extensions(
             output, installed, builtins, shared_client_builtins, selected, args.overwrite,
-            args.workers, tasks_log, done_log,
+            args.workers, tasks_csv, done_log,
         )
     if args.mode == "extensions":
         print(f"Bundle summary: {extension_failures} VSIX tasks failed.")

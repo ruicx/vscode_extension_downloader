@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import tarfile
 import unittest
 from collections import Counter
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -68,8 +70,10 @@ class DownloadTests(unittest.TestCase):
         ):
             with self.subTest(mode=mode), TemporaryDirectory() as temporary:
                 output = Path(temporary).resolve()
-                tasks = output / "tasks.log"
+                tasks = output / "tasks.csv"
                 done = output / "done.log"
+                legacy_tasks = output / "tasks.log"
+                legacy_tasks.write_text("legacy manifest", encoding="utf-8")
                 for log in (tasks, done):
                     log.write_text("previous run", encoding="utf-8")
                 args = ["download.py", "--output", str(output)]
@@ -89,11 +93,62 @@ class DownloadTests(unittest.TestCase):
                 self.assertEqual(discover.called, expect_extensions)
                 self.assertEqual(extensions.called, expect_extensions)
                 self.assertEqual(cached.called, mode == "extensions")
+                self.assertEqual(legacy_tasks.read_text(encoding="utf-8"), "legacy manifest")
                 if expect_extensions:
                     self.assertEqual(extensions.call_args.args[4], ["sample.lint"])
+                    self.assertEqual(tasks.read_text(encoding="utf-8"), "")
                 else:
                     for log in (tasks, done):
                         self.assertEqual(log.read_text(encoding="utf-8"), "previous run")
+
+    def test_extension_file_selects_ids_without_a_local_profile(self) -> None:
+        """Read a UTF-8 list and pass normalized IDs to the downloader."""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "extensions.txt"
+            source.write_text(
+                "# Selected extensions\n  # Build tools\n Sample.Lint \n\nsample.build # Optional\n",
+                encoding="utf-8-sig",
+            )
+            args = [
+                "download.py", "--mode", "extensions", "--extension-file", str(source),
+                "--output", str(root / "bundle"),
+            ]
+            with patch("sys.argv", args), patch.object(
+                download, "get_installed_extensions", side_effect=FileNotFoundError("missing profile")
+            ), patch.object(
+                download, "cached_vscode_builtins", return_value=({}, set())
+            ), patch.object(download, "download_extensions", return_value=0) as extensions:
+                self.assertEqual(download.main(), 0)
+            self.assertEqual(extensions.call_args.args[1], {})
+            self.assertEqual(extensions.call_args.args[4], ["sample.lint", "sample.build"])
+
+    def test_extension_file_rejects_unusable_lists(self) -> None:
+        """Stop before creating output when the requested list cannot be used."""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "extensions.txt"
+            output = root / "bundle"
+            args = [
+                "download.py", "--mode", "extensions", "--extension-file", str(source),
+                "--output", str(output),
+            ]
+            for content, message in (
+                (None, "Could not read extension list"),
+                (" \n\n", "Extension list is empty"),
+                ("# Only comments\n", "Extension list is empty"),
+                ("sample.lint\ninvalid\n", "invalid extension ID"),
+            ):
+                with self.subTest(content=content):
+                    if content is not None:
+                        source.write_text(content, encoding="utf-8")
+                    with patch("sys.argv", args), patch.object(
+                        download, "get_installed_extensions", return_value={}
+                    ), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as result:
+                        download.main()
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn(message, stderr.getvalue())
+                    self.assertFalse(output.exists())
 
     def test_legacy_bundle_uses_system_installer_for_same_commit(self) -> None:
         """Replace the User Installer digest while preserving the pinned commit."""
@@ -226,10 +281,11 @@ class DownloadTests(unittest.TestCase):
 
     def test_dependency_cycles_and_builtin_extensions(self) -> None:
         """Resolve a dependency cycle once per platform and use bundled dependencies."""
+        warning = 'Malformed dependency, got "latex"\nCheck the extension manifest'
         packages = {
             download.REMOTE_SSH: download.Vsix("", ()),
             "sample.pack": download.Vsix("", ("sample.language", "vscode.git", "vscode.desktop")),
-            "sample.language": download.Vsix("", ("sample.pack",)),
+            "sample.language": download.Vsix("", ("sample.pack",), (warning,)),
         }
 
         def fetch_package(
@@ -251,7 +307,7 @@ class DownloadTests(unittest.TestCase):
             fetch.side_effect = fetch_package
             builtins = {platform: {"vscode.git"} for platform, _ in download.PLATFORMS}
             builtins["win32-x64"].add("vscode.desktop")
-            tasks_log, done_log = io.StringIO(), io.StringIO()
+            tasks_csv, done_log = io.StringIO(newline=""), io.StringIO()
             result = download.download_extensions(
                 Path(temporary),
                 dict.fromkeys(packages, "1.0.0"),
@@ -260,13 +316,23 @@ class DownloadTests(unittest.TestCase):
                 ["sample.pack"],
                 False,
                 2,
-                tasks_log,
+                tasks_csv,
                 done_log,
             )
         self.assertEqual(result, 0)
         identifiers = Counter(call.args[1] for call in fetch.call_args_list)
         self.assertEqual(identifiers, {download.REMOTE_SSH: 1, "sample.pack": 4, "sample.language": 3})
-        self.assertEqual(tasks_log.getvalue().count("\tvscode.git\t\tbundled\t"), 3)
-        self.assertEqual(tasks_log.getvalue().count("\tvscode.desktop\t\tclient-bundled\t"), 2)
-        self.assertIn("stable fallback for installed version 1.0.0", tasks_log.getvalue())
+        tasks_csv.seek(0)
+        rows = list(csv.DictReader(tasks_csv))
+        statuses = Counter((row["id"], row["status"]) for row in rows)
+        self.assertEqual(statuses["vscode.git", "bundled"], 3)
+        self.assertEqual(statuses["vscode.desktop", "client-bundled"], 2)
+        self.assertIn(
+            "universal; stable fallback for installed version 1.0.0",
+            [row["detail"] for row in rows],
+        )
+        self.assertEqual(
+            [row["detail"] for row in rows if row["id"] == "sample.language"],
+            [f"universal; {warning}"] * 3,
+        )
         self.assertEqual(fallback.call_args.args[1:], ("sample.pack", "linux-arm64"))
