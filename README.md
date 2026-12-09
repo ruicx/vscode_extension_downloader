@@ -88,6 +88,18 @@ build. A nonzero exit status means at least one requested artifact failed. The
 In extensions-only mode, the manifest can also record a known built-in dependency
 to check on the target Server when its archive is unavailable locally.
 
+For Ubuntu 18.04 ARM64, also run the following command on the connected computer
+with Docker's Linux engine available. Use the same `-o` value as `download.py`.
+
+```powershell
+python prepare_ubuntu1804_arm64.py -o ./vsix_downloads
+```
+
+This adds `server/linux-arm64/ubuntu-18.04-arm64.tar.gz`. The script takes the
+runtime libraries from a pinned Ubuntu 20.04 ARM64 image and includes PatchELF
+0.18.0. Docker only creates and exports a container, so an x86-64 build computer
+can generate the archive.
+
 VSIX filenames use `publisher.name-version-target.vsix`, where the target
 is the requested platform. The `detail` column records whether the file is a
 platform build or universal, and records version fallbacks and malformed
@@ -119,7 +131,7 @@ the default VS Code profile.
 Copy `install_extension.sh` and the bundle to each host. To reduce the
 transfer, keep `tasks.csv`, `client/build.json`, the host's two archives
 under `server/`, and its VSIX folder (`linux/` for x86_64 or
-`linux-arm64/` for ARM64). Run the script with Bash and Python 3.8 or newer
+`linux-arm64/` for ARM64). Run the script with Bash and Python 3.6 or newer
 as the user who will connect through Remote - SSH.
 
 ```bash
@@ -132,6 +144,21 @@ It uses that Server to install workspace extensions before the first VS Code
 connection. Extensions that prefer the local UI, browser-only extensions, and
 packages that contribute only themes, icons, keybindings, or snippets normally
 stay on the client. Language packs can install on both sides.
+
+For **Ubuntu 18.04 ARM64**, also copy `server/linux-arm64/ubuntu-18.04-arm64.tar.gz`
+and use the same install command. The target needs kernel 4.18 or newer, the
+stock Python 3.6 or newer, and Bash as the connecting account's login shell.
+Run the installer as that account. It installs the runtime under
+`~/.vscode-server/ubuntu-18.04-arm64` and adds a marked block at the start of
+`~/.bashrc` so non-interactive SSH sessions pass the runtime paths to VS Code.
+If you use `VSCODE_AGENT_FOLDER`, keep it consistent with the Server location
+used by the client. [Microsoft's compatibility workaround](https://code.visualstudio.com/docs/remote/faq#_can-i-run-vs-code-server-on-older-linux-distributions)
+
+To roll back, disconnect and stop the Server for this host. Remove the marked
+`VS Code Ubuntu 18.04 ARM64 runtime` block from `~/.bashrc`, then remove the
+runtime directory and each `cli/servers/Stable-<commit>/server` directory
+installed with the workaround. Each of those Server builds contains an
+absolute linker path set during installation.
 
 Both scripts prefer `tasks.csv` and use the tab-separated `tasks.log` for older
 bundles without a CSV. They use bundled VSIX files for dependencies and verify
